@@ -695,3 +695,341 @@ def test_display_references_are_browsable_and_rule_decisions_are_optional(monkey
             assert [edge["data"]["review_status"] for edge in rule_edges] == [decision]
     canonical = service.graph(revision=revision, user_id="admin")["graph"]
     assert canonical["edges"] == []
+
+
+def test_ontology_generation_job_api_single_flight_and_completion(monkeypatch):
+    import asyncio
+    import time
+    from dbgpt_app.scene.ask_data.ontology.llm_generator import OntologyLLMGenerator
+
+    app = FastAPI()
+    app.include_router(ontology_api.router)
+    run_count = 0
+
+    async def slow_generate(prompt: str) -> str:
+        nonlocal run_count
+        await asyncio.sleep(0.08)
+        if "输入场景：" in prompt:
+            run_count += 1
+            return json.dumps(
+                {
+                    "scene_id": "scene_demo",
+                    "domain_id": None,
+                    "scene_name": "测试场景",
+                    "entities": [
+                        {
+                            "local_id": "ent_demo",
+                            "name": "示例对象",
+                            "aliases": [],
+                            "definition": "示例业务对象",
+                            "business_role": "核心对象",
+                            "entity_type": "core_business_object",
+                            "bound_fields": ["demo_id"],
+                            "evidence": [
+                                {
+                                    "scene_id": "scene_demo",
+                                    "quote": "示例业务对象说明。",
+                                    "section": "业务语义说明",
+                                }
+                            ],
+                        }
+                    ],
+                    "metrics": [],
+                    "relations": [],
+                    "analysis_capabilities": [],
+                    "join_key_candidates": [],
+                    "clarification_rules": [],
+                    "quality_warnings": [],
+                },
+                ensure_ascii=False,
+            )
+        return json.dumps(
+            {
+                "entities": [
+                    {
+                        "id": "ent_demo",
+                        "name": "示例对象",
+                        "aliases": [],
+                        "definition": "示例业务对象",
+                        "business_analysis_role": "核心对象",
+                        "source_scenes": ["scene_demo"],
+                        "source_entity_refs": [
+                            {"scene_id": "scene_demo", "local_id": "ent_demo"}
+                        ],
+                        "evidence": [],
+                    }
+                ],
+                "relations": [],
+                "metrics": [],
+                "metric_relations": [],
+                "analysis_dimensions": [],
+                "cross_scene_analysis_paths": [],
+                "result_analysis_rules": [],
+                "clarification_rules": [],
+                "unresolved_questions": [],
+            },
+            ensure_ascii=False,
+        )
+
+    service = OntologyLifecycleService(
+        InMemoryOntologyRepository(),
+        llm_generator=OntologyLLMGenerator(slow_generate),
+        generation_mode="llm",
+    )
+    previous_service = ontology_api.get_ontology_service()
+    ontology_api.configure_ontology_service(service)
+    demo_md = """---
+schema_version: "1"
+scene_id: scene_demo
+name: 测试场景
+data_source: demo
+view: demo_view
+---
+<!-- dataman:document=business-semantics -->
+示例业务对象说明。
+"""
+    demo_snap = Snapshot(
+        snapshot_id="snap_demo_1",
+        scene_id="scene_demo",
+        revision_id="1",
+        status=SnapshotStatus.ACTIVE,
+        content_hash="sha256:demo",
+        source_hashes=SnapshotSourceHashes(
+            semantic_hash="sha256:demo_sem",
+            schema_hash="sha256:demo_sch",
+            knowledge_hash="sha256:demo_kb",
+        ),
+        routing_projection={"name": "测试场景"},
+        runtime_config={"documents": {"semantic_md": demo_md}},
+    )
+    monkeypatch.setattr(
+        ontology_api,
+        "_authorized_scene_sources",
+        lambda _principal: [{"snapshot": demo_snap, "semantic_md": demo_md}],
+    )
+    app.dependency_overrides[ontology_api.get_principal] = lambda: AskDataPrincipal(
+        user_id="admin", roles=frozenset({"admin"})
+    )
+    try:
+        with TestClient(app) as client:
+            first = client.post(
+                "/api/v1/ask-data/ontology/draft/generation-jobs",
+                json={"strategy": "incremental"},
+            )
+            assert first.status_code == 200
+            job1 = first.json()["data"]
+            assert job1["status"] == "running"
+            assert job1["reused_existing"] is False
+
+            second = client.post(
+                "/api/v1/ask-data/ontology/draft/generation-jobs",
+                json={"strategy": "incremental"},
+            )
+            assert second.status_code == 200
+            job2 = second.json()["data"]
+            assert job2["job_id"] == job1["job_id"]
+            assert job2["reused_existing"] is True
+
+            final_job = job1
+            for _ in range(40):
+                polled = client.get(
+                    f"/api/v1/ask-data/ontology/draft/generation-jobs/{job1['job_id']}"
+                )
+                assert polled.status_code == 200
+                final_job = polled.json()["data"]
+                if final_job["status"] in {"succeeded", "failed"}:
+                    break
+                time.sleep(0.05)
+
+            assert final_job["status"] == "succeeded"
+            assert final_job["result"]["revision"]["markdown"]
+            assert "示例对象" in final_job["result"]["revision"]["markdown"]
+            assert run_count == 1
+
+            current = client.get("/api/v1/ask-data/ontology/draft/generation-jobs/current")
+            assert current.status_code == 200
+            assert current.json()["data"]["job_id"] == job1["job_id"]
+    finally:
+        ontology_api.configure_ontology_service(previous_service)
+
+
+def test_deleting_active_scene_deactivates_snapshot_and_notifies_ontology():
+    app = FastAPI()
+    app.include_router(scenes_api.router)
+    app.include_router(ontology_api.router)
+    ontology_service = OntologyLifecycleService(InMemoryOntologyRepository())
+    previous_ontology_service = ontology_api.get_ontology_service()
+    previous_scene_state = {
+        "repository": scenes_api._repository,
+        "service": scenes_api._service,
+        "snapshot_service": scenes_api._snapshot_service,
+        "publish_service": scenes_api._publish_service,
+        "run_service": scenes_api._run_service,
+        "router_agent": scenes_api._router_agent,
+        "audit_repository": scenes_api._audit_repository,
+        "authorizer": scenes_api._authorizer,
+        "idempotency_repository": scenes_api._idempotency_repository,
+        "principal_resolver": scenes_api._principal_resolver,
+    }
+    semantic_md = """---
+schema_version: "1"
+scene_id: scene_to_delete
+name: 待删除场景
+description: 删除联动测试场景
+data_source: dataman_data
+view: sync.demo_view
+---
+<!-- dataman:document=business-semantics -->
+测试场景。
+"""
+    scene_repository = InMemorySceneRepository()
+    snapshot_service = InMemorySnapshotService()
+    _, revision = scene_repository.create_scene(
+        scene_id="scene_to_delete",
+        name="待删除场景",
+        description="删除联动测试场景",
+        data_source_name="dataman_data",
+        view_name="sync.demo_view",
+        semantic_md=semantic_md,
+        created_by="admin",
+    )
+    scene_repository.save_revision(
+        revision.model_copy(update={"status": RevisionStatus.READY})
+    )
+    snapshot = Snapshot(
+        snapshot_id="snap_delete_v1",
+        scene_id="scene_to_delete",
+        revision_id="1",
+        status=SnapshotStatus.READY,
+        content_hash="sha256:del",
+        source_hashes=SnapshotSourceHashes(
+            semantic_hash="sha256:del_sem",
+            schema_hash="sha256:del_sch",
+            knowledge_hash="sha256:del_kb",
+        ),
+        routing_projection={"name": "待删除场景"},
+        runtime_config={"documents": {"semantic_md": semantic_md}},
+    )
+    snapshot_service.save_ready(snapshot)
+    active = snapshot_service.activate(snapshot.snapshot_id)
+    scene_repository.activate("scene_to_delete", 1, active)
+
+    ontology_api.configure_ontology_service(ontology_service)
+    scenes_api.configure_ask_data_services(
+        repository=scene_repository,
+        snapshot_service=snapshot_service,
+        run_service=None,
+    )
+    admin = AskDataPrincipal(user_id="admin", roles=frozenset({"admin"}))
+    app.dependency_overrides[ontology_api.get_principal] = lambda: admin
+    app.dependency_overrides[scenes_api.get_principal] = lambda: admin
+    try:
+        client = TestClient(app)
+        # Generate initial draft bound to scene_to_delete
+        draft_rev = client.get("/api/v1/ask-data/ontology/draft").json()["data"]["revision"]
+        gen = client.post(
+            "/api/v1/ask-data/ontology/draft/from-active-scenes",
+            json={"expected_revision": draft_rev, "apply": True, "mode": "rules"},
+        )
+        assert gen.status_code == 200
+        assert len(client.get("/api/v1/ask-data/ontology").json()["data"]["source_scenes"]) == 1
+
+        # Directly DELETE the active scene (without clicking disable first!)
+        deleted = client.delete("/api/v1/ask-data/scenes/scene_to_delete")
+        assert deleted.status_code == 200
+        assert snapshot_service.active("scene_to_delete") is None
+        assert snapshot_service.active_snapshots() == []
+
+        # Ontology immediately sees source_scenes empty and detects scene_to_delete as removed!
+        overview = client.get("/api/v1/ask-data/ontology").json()["data"]
+        assert overview["source_scenes"] == []
+        diff = client.post(
+            "/api/v1/ask-data/ontology/draft/from-active-scenes",
+            json={"expected_revision": draft_rev, "apply": False},
+        ).json()["data"]
+        assert diff["pending_count"] == 1
+        assert diff["changes"][0]["scene_id"] == "scene_to_delete"
+        assert diff["changes"][0]["kind"] == "removed"
+    finally:
+        ontology_api.configure_ontology_service(previous_ontology_service)
+        scenes_api._repository = previous_scene_state["repository"]
+        scenes_api._service = previous_scene_state["service"]
+        scenes_api._snapshot_service = previous_scene_state["snapshot_service"]
+        scenes_api._publish_service = previous_scene_state["publish_service"]
+        scenes_api._run_service = previous_scene_state["run_service"]
+        scenes_api._router_agent = previous_scene_state["router_agent"]
+        scenes_api._audit_repository = previous_scene_state["audit_repository"]
+        scenes_api._authorizer = previous_scene_state["authorizer"]
+        scenes_api._idempotency_repository = previous_scene_state["idempotency_repository"]
+        scenes_api._principal_resolver = previous_scene_state["principal_resolver"]
+
+
+def test_batch_review_api_confirms_metrics_and_skips_incomplete_bridge(monkeypatch):
+    app = FastAPI()
+    app.include_router(ontology_api.router)
+    service = OntologyLifecycleService(InMemoryOntologyRepository())
+    previous_service = ontology_api.get_ontology_service()
+    ontology_api.configure_ontology_service(service)
+    monkeypatch.setattr(ontology_api, "_authorized_scene_sources", lambda _p: [])
+    app.dependency_overrides[ontology_api.get_principal] = lambda: AskDataPrincipal(
+        user_id="admin", roles=frozenset({"admin"})
+    )
+    try:
+        client = TestClient(app)
+        draft = client.get("/api/v1/ask-data/ontology/draft").json()["data"]
+        rev = draft["revision"]
+        md = (
+            draft["markdown"]
+            + """
+## 业务实体
+
+| ID | 名称 | 别名 | 定义 |
+| --- | --- | --- | --- |
+| ent_a | 实体A |  | 实体A |
+
+## 指标
+
+| ID | 名称 | 所属实体 | 单位 | 计算公式 | 来源场景 |
+| --- | --- | --- | --- | --- | --- |
+| m_one | 指标一 | ent_a | 个 |  |  |
+| m_two | 指标二 | ent_a | 个 |  |  |
+
+## 跨场景分析路径
+
+| ID | 状态 | 分析主题 | 涉及场景 |
+| --- | --- | --- | --- |
+| path_incomplete | candidate | 未补齐桥接 | scene_a、scene_b |
+"""
+        )
+        assert client.put(
+            "/api/v1/ask-data/ontology/draft",
+            json={"markdown": md, "expected_revision": rev},
+        ).status_code == 200
+        state = client.get(f"/api/v1/ask-data/ontology/revisions/{rev}/reviews").json()["data"]
+        required_items = [item for item in state["items"] if item["required"]]
+        assert len(required_items) == 3
+
+        batch = client.post(
+            f"/api/v1/ask-data/ontology/revisions/{rev}/reviews/batch",
+            json={
+                "items": [
+                    {
+                        "target_type": item["target_type"],
+                        "target_id": item["target_id"],
+                        "expected_fingerprint": item["fingerprint"],
+                    }
+                    for item in required_items
+                ],
+                "decision": "confirmed",
+                "comment": "批量确认",
+            },
+        )
+        assert batch.status_code == 200
+        data = batch.json()["data"]
+        assert data["reviewed_count"] == 2
+        assert len(data["skipped"]) == 1
+        assert data["skipped"][0]["target_id"] == "path_incomplete"
+        assert data["review_state"]["confirmed_required_count"] == 2
+        assert data["review_state"]["pending_count"] == 1
+    finally:
+        ontology_api.configure_ontology_service(previous_service)

@@ -1,19 +1,34 @@
 import MarkDownContext from '@/new-components/common/MarkdownContext';
-import ConstructLayout from '@/new-components/layout/Construct';
 import axios from '@/utils/ctx-axios';
 import {
+  ApiOutlined,
+  BarChartOutlined,
+  BookOutlined,
   CloseOutlined,
   CloudUploadOutlined,
+  CodeOutlined,
+  DeleteOutlined,
   DownOutlined,
   EllipsisOutlined,
+  EyeOutlined,
+  FileTextOutlined,
+  FormOutlined,
+  FundOutlined,
   GithubOutlined,
+  GlobalOutlined,
   InboxOutlined,
+  MessageOutlined,
+  PlayCircleOutlined,
   PlusOutlined,
+  RightOutlined,
   SearchOutlined,
+  ThunderboltOutlined,
+  ToolOutlined,
 } from '@ant-design/icons';
 import {
   Button,
   Dropdown,
+  Empty,
   Form,
   Input,
   MenuProps,
@@ -30,7 +45,8 @@ import {
   theme,
 } from 'antd';
 import type { DataNode } from 'antd/es/tree';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useRouter } from 'next/router';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 
 interface SkillItem {
@@ -38,7 +54,7 @@ interface SkillItem {
   name: string;
   description: string;
   version: string;
-  author: string;
+  author: string | null;
   skill_type: string;
   tags: string[];
   type: string;
@@ -65,20 +81,30 @@ interface SkillDetail {
   metadata: Record<string, string>;
 }
 
-function getSkillEmoji(skillType: string): string {
-  switch (skillType) {
+type SkillFilter = 'all' | 'enabled' | 'official' | 'personal';
+
+function getSkillIcon(skill: Pick<SkillItem, 'name' | 'skill_type'>): ReactNode {
+  const name = (skill.name || '').toLowerCase();
+  if (/filler|template|form/.test(name)) return <FormOutlined />;
+  if (/doc|pdf|word|docx|file|markdown|ppt/.test(name)) return <FileTextOutlined />;
+  if (/dashboard|report/.test(name)) return <FundOutlined />;
+  if (/api|metric|connector|webhook|integration/.test(name)) return <ApiOutlined />;
+  if (/csv|excel|data|chart|sql|analytics/.test(name)) return <BarChartOutlined />;
+  if (/creator|builder|tool|skill/.test(name)) return <ToolOutlined />;
+
+  switch (skill.skill_type) {
     case 'data_analysis':
-      return '\u{1F4CA}';
+      return <BarChartOutlined />;
     case 'coding':
-      return '\u{1F4BB}';
+      return <CodeOutlined />;
     case 'web_search':
-      return '\u{1F50D}';
+      return <GlobalOutlined />;
     case 'knowledge_qa':
-      return '\u{1F4DA}';
+      return <BookOutlined />;
     case 'chat':
-      return '\u{1F4AC}';
+      return <MessageOutlined />;
     default:
-      return '\u26A1';
+      return <ThunderboltOutlined />;
   }
 }
 
@@ -97,11 +123,19 @@ function getSkillKey(skill: SkillItem): string {
   return skill.file_path || skill.id || skill.name;
 }
 
+function formatAuthor(author: string | null | undefined): string | null {
+  const cleaned = (author || '').trim();
+  if (!cleaned || cleaned.toLowerCase() === 'unknown') return null;
+  return cleaned.startsWith('@') ? cleaned : `@${cleaned}`;
+}
+
 function Skills() {
   const { t } = useTranslation();
+  const router = useRouter();
   const [searchValue, setSearchValue] = useState('');
-  const [officialOnly, setOfficialOnly] = useState(false);
+  const [activeFilter, setActiveFilter] = useState<SkillFilter>('all');
   const [enabledMap, setEnabledMap] = useState<Record<string, boolean>>({});
+  const [togglingMap, setTogglingMap] = useState<Record<string, boolean>>({});
   const [detailOpen, setDetailOpen] = useState(false);
   const [selectedSkill, setSelectedSkill] = useState<SkillItem | null>(null);
   const [uploadOpen, setUploadOpen] = useState(false);
@@ -173,17 +207,53 @@ function Skills() {
     }
   }, []);
 
+  const isSkillEnabled = useCallback(
+    (skill: SkillItem) => {
+      const key = getSkillKey(skill);
+      return enabledMap[key] ?? skill.enabled !== false;
+    },
+    [enabledMap],
+  );
+
+  const stats = useMemo(() => {
+    let enabled = 0;
+    let official = 0;
+    let personal = 0;
+    for (const skill of skillsList) {
+      if (isSkillEnabled(skill)) enabled += 1;
+      if (skill.type === 'official') official += 1;
+      else personal += 1;
+    }
+    return {
+      total: skillsList.length,
+      enabled,
+      official,
+      personal,
+    };
+  }, [skillsList, isSkillEnabled]);
+
   const filteredSkills = useMemo(() => {
     let list = skillsList;
-    if (officialOnly) {
+    if (activeFilter === 'official') {
       list = list.filter(s => s.type === 'official');
+    } else if (activeFilter === 'personal') {
+      list = list.filter(s => s.type !== 'official');
+    } else if (activeFilter === 'enabled') {
+      list = list.filter(s => isSkillEnabled(s));
     }
     if (searchValue.trim()) {
       const q = searchValue.trim().toLowerCase();
-      list = list.filter(s => s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q));
+      list = list.filter(
+        s =>
+          s.name.toLowerCase().includes(q) ||
+          (s.description || '').toLowerCase().includes(q) ||
+          (s.tags || []).some(tag => tag.toLowerCase().includes(q)),
+      );
     }
     return list;
-  }, [skillsList, officialOnly, searchValue]);
+  }, [skillsList, activeFilter, searchValue, isSkillEnabled]);
+
+  const hasActiveFilter = activeFilter !== 'all' || searchValue.trim().length > 0;
 
   const handleCardClick = useCallback(
     (skill: SkillItem) => {
@@ -200,9 +270,20 @@ function Skills() {
     setSkillDetail(null);
   }, []);
 
+  const handleTrySkill = useCallback(
+    (skill: SkillItem) => {
+      const prompt = t('skills_try_prompt', { name: skill.name });
+      handleCloseDetail();
+      void router.push(`/?q=${encodeURIComponent(prompt)}`);
+    },
+    [handleCloseDetail, router, t],
+  );
+
   const handleToggle = useCallback(
     async (skill: SkillItem, checked: boolean) => {
       const key = getSkillKey(skill);
+      if (togglingMap[key]) return;
+      setTogglingMap(prev => ({ ...prev, [key]: true }));
       setEnabledMap(prev => ({ ...prev, [key]: checked }));
       setSkillsList(prev => prev.map(item => (getSkillKey(item) === key ? { ...item, enabled: checked } : item)));
       try {
@@ -220,9 +301,15 @@ function Skills() {
         setEnabledMap(prev => ({ ...prev, [key]: !checked }));
         setSkillsList(prev => prev.map(item => (getSkillKey(item) === key ? { ...item, enabled: !checked } : item)));
         message.error(t('skills_toggle_failed'));
+      } finally {
+        setTogglingMap(prev => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
       }
     },
-    [t],
+    [t, togglingMap],
   );
 
   const handleDeleteSkill = useCallback(
@@ -271,7 +358,6 @@ function Skills() {
     (selectedKeys: React.Key[]) => {
       if (!selectedSkill || selectedKeys.length === 0) return;
       const key = selectedKeys[0] as string;
-      // Only fetch if it looks like a file (no children in the tree)
       if (skillDetail?.tree) {
         const findNode = (node: TreeNode, target: string): TreeNode | null => {
           if (node.key === target) return node;
@@ -379,12 +465,13 @@ function Skills() {
         message.success(t('skills_github_import_success'));
         setImportModalVisible(false);
         importForm.resetFields();
+        setGithubUrlValue('');
         fetchSkillsList();
       } else {
         message.error(res?.err_msg || t('skills_github_import_failed'));
       }
     } catch (e: any) {
-      if (e?.errorFields) return; // form validation error, not API error
+      if (e?.errorFields) return;
       message.error(t('skills_github_import_failed'));
     } finally {
       setImportLoading(false);
@@ -416,120 +503,235 @@ function Skills() {
     },
   ];
 
-  return (
-    <ConstructLayout>
-      <Spin spinning={listLoading}>
-        <div className='h-screen w-full p-4 md:p-6 overflow-y-auto'>
-          {/* Header */}
-          <div className='mb-6'>
-            <h1 className='text-2xl font-bold text-gray-900 dark:text-white mb-1'>{t('skills')}</h1>
-            <p className='text-sm text-gray-500 dark:text-gray-400'>{t('skills_page_subtitle')}</p>
-          </div>
+  const filterTabs: Array<{ key: SkillFilter; label: string; count: number }> = [
+    { key: 'all', label: t('skills_filter_all'), count: stats.total },
+    { key: 'enabled', label: t('skills_filter_enabled'), count: stats.enabled },
+    { key: 'official', label: t('skills_official_tag'), count: stats.official },
+    { key: 'personal', label: t('skills_custom_tag'), count: stats.personal },
+  ];
 
-          {/* Controls bar */}
-          <div className='flex items-center gap-3 mb-6'>
+  return (
+    <main className='dashboard-main-canvas dashboard-skills-page min-h-0 flex-1 overflow-y-auto bg-[#f7f9fc] px-4 py-6 dark:bg-[#1c1d20] md:px-6'>
+      <div className='mx-auto flex w-full max-w-6xl flex-col'>
+        {/* Page Header */}
+        <div className='dashboard-page-header'>
+          <div className='min-w-0'>
+            <h1 className='dashboard-page-title m-0'>{t('skills')}</h1>
+            <p className='dashboard-page-subtitle m-0'>{t('skills_page_subtitle')}</p>
+          </div>
+          <div className='flex shrink-0 items-center gap-2'>
+            <Dropdown menu={{ items: addMenuItems }} trigger={['click']} placement='bottomRight'>
+              <Button type='primary' icon={<PlusOutlined />} className='skills-add-btn inline-flex items-center'>
+                <span>{t('skills_add_btn')}</span>
+                <DownOutlined className='ml-1.5 text-[10px] opacity-85' />
+              </Button>
+            </Dropdown>
+          </div>
+        </div>
+
+        {/* Summary Metric Strip */}
+        <div className='dashboard-summary-strip'>
+          <div className='dashboard-summary-item'>
+            <div className='dashboard-summary-label'>{t('skills_stat_total')}</div>
+            <div className='dashboard-summary-value'>{stats.total}</div>
+          </div>
+          <div className='dashboard-summary-item'>
+            <div className='dashboard-summary-label'>{t('skills_stat_enabled')}</div>
+            <div className='dashboard-summary-value'>{stats.enabled}</div>
+          </div>
+          <div className='dashboard-summary-item'>
+            <div className='dashboard-summary-label'>{t('skills_stat_official')}</div>
+            <div className='dashboard-summary-value'>{stats.official}</div>
+          </div>
+          <div className='dashboard-summary-item'>
+            <div className='dashboard-summary-label'>{t('skills_stat_custom')}</div>
+            <div className='dashboard-summary-value'>{stats.personal}</div>
+          </div>
+        </div>
+
+        {/* Filter & Search Toolbar */}
+        <div className='skills-toolbar mb-5 flex flex-wrap items-center justify-between gap-3'>
+          <div className='flex flex-1 flex-wrap items-center gap-3'>
             <Input
-              prefix={<SearchOutlined className='text-gray-400' />}
+              prefix={<SearchOutlined className='skills-search-icon' />}
               placeholder={t('skills_search_placeholder')}
               value={searchValue}
               onChange={e => setSearchValue(e.target.value)}
               allowClear
-              className='w-[240px] h-[36px] backdrop-filter backdrop-blur-lg bg-white bg-opacity-30 border border-gray-200 rounded-lg dark:border-[#6f7f95] dark:bg-[#6f7f95] dark:bg-opacity-60'
+              className='skills-search-input w-full sm:w-72'
             />
-            <Tag
-              className='cursor-pointer select-none px-3 py-1 rounded-lg text-sm'
-              color={officialOnly ? 'blue' : undefined}
-              onClick={() => setOfficialOnly(!officialOnly)}
-            >
-              {officialOnly ? '✓ ' : ''}
-              {t('skills_official_tag')}
-            </Tag>
-            <div className='flex-1' />
-            <Dropdown menu={{ items: addMenuItems }} trigger={['click']}>
-              <Button className='border-none text-white bg-button-gradient flex items-center' icon={<PlusOutlined />}>
-                {t('skills_add_btn')} <DownOutlined className='ml-1 text-[10px]' />
-              </Button>
-            </Dropdown>
+            <div className='skills-filter-group' role='tablist' aria-label={t('skills')}>
+              {filterTabs.map(tab => {
+                const active = activeFilter === tab.key;
+                return (
+                  <button
+                    key={tab.key}
+                    type='button'
+                    role='tab'
+                    aria-selected={active}
+                    onClick={() => setActiveFilter(tab.key)}
+                    className={`skills-filter-pill ${active ? 'skills-filter-pill-active' : ''}`}
+                  >
+                    <span>{tab.label}</span>
+                    <span className='skills-filter-count'>{tab.count}</span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
-          {/* Skill cards grid */}
-          {filteredSkills.length === 0 && !listLoading ? (
-            <div className='flex items-center justify-center h-60 text-gray-400 dark:text-gray-500'>
-              {t('skills_empty')}
-            </div>
-          ) : (
-            <div className='grid grid-cols-1 md:grid-cols-2 gap-4 pb-12'>
-              {filteredSkills.map(skill => (
-                <div
-                  key={getSkillKey(skill)}
-                  className={`backdrop-filter backdrop-blur-lg bg-white bg-opacity-70 border-2 border-white rounded-lg shadow p-5 cursor-pointer transition-all duration-200 hover:shadow-lg hover:border-blue-200 relative group dark:border-[#6f7f95] dark:bg-[#6f7f95] dark:bg-opacity-60 ${enabledMap[getSkillKey(skill)] === false ? 'opacity-60' : ''}`}
-                  onClick={() => handleCardClick(skill)}
-                >
-                  {/* Toggle switch */}
-                  <div className='absolute top-4 right-4 z-10' onClick={e => e.stopPropagation()}>
-                    <Switch
-                      size='small'
-                      checked={enabledMap[getSkillKey(skill)] ?? skill.enabled !== false}
-                      onChange={checked => handleToggle(skill, checked)}
-                    />
-                  </div>
-
-                  {/* Name + emoji */}
-                  <div className='flex items-center gap-2 mb-2 pr-12'>
-                    <span className='text-lg'>{getSkillEmoji(skill.skill_type)}</span>
-                    <Tooltip title={skill.name}>
-                      <span className='font-semibold text-base text-gray-900 dark:text-white line-clamp-1'>
-                        {skill.name}
-                      </span>
-                    </Tooltip>
-                  </div>
-
-                  {/* Description */}
-                  <p className='text-sm text-gray-500 dark:text-gray-400 line-clamp-2 min-h-[40px] mb-3'>
-                    {skill.description || t('no_data')}
-                  </p>
-
-                  {/* Footer */}
-                  <div className='flex items-center justify-between text-xs text-gray-400 dark:text-gray-500'>
-                    <div className='flex items-center gap-2'>
-                      {skill.type === 'official' ? (
-                        <Tag color='blue' className='text-xs m-0'>
-                          {t('skills_official_tag')}
-                        </Tag>
-                      ) : (
-                        <span>@{skill.author || 'unknown'}</span>
-                      )}
-                      <span>·</span>
-                      <span>{t('skills_updated_at', { date: '2026-02-06' })}</span>
-                    </div>
-                    <div className='opacity-100 transition-opacity' onClick={e => e.stopPropagation()}>
-                      <Dropdown
-                        trigger={['click']}
-                        menu={{
-                          items: [
-                            {
-                              key: 'delete',
-                              label: t('Delete'),
-                              danger: true,
-                              disabled: skill.deletable === false,
-                            },
-                          ],
-                          onClick: ({ key, domEvent }) => {
-                            domEvent.stopPropagation();
-                            if (key === 'delete') handleDeleteSkill(skill);
-                          },
-                        }}
-                      >
-                        <EllipsisOutlined className='p-1 hover:bg-gray-100 dark:hover:bg-gray-700 rounded cursor-pointer' />
-                      </Dropdown>
-                    </div>
-                  </div>
-                </div>
-              ))}
+          {!listLoading && (
+            <div className='skills-result-meta text-xs tabular-nums'>
+              {hasActiveFilter
+                ? t('skills_count_filtered', { shown: filteredSkills.length, total: stats.total })
+                : t('skills_count_summary', { count: stats.total })}
             </div>
           )}
         </div>
-      </Spin>
+
+        {/* Skill Cards Grid */}
+        <Spin spinning={listLoading}>
+          {listLoading && skillsList.length === 0 ? (
+            <div className='skills-empty-box flex min-h-[260px] items-center justify-center' />
+          ) : filteredSkills.length === 0 ? (
+            <div className='skills-empty-box flex min-h-[260px] flex-col items-center justify-center px-6 py-12 text-center'>
+              <Empty
+                image={Empty.PRESENTED_IMAGE_SIMPLE}
+                description={hasActiveFilter ? t('skills_no_match') : t('skills_empty')}
+              >
+                {hasActiveFilter ? (
+                  <Button
+                    onClick={() => {
+                      setSearchValue('');
+                      setActiveFilter('all');
+                    }}
+                  >
+                    {t('skills_reset_filter')}
+                  </Button>
+                ) : (
+                  <Dropdown menu={{ items: addMenuItems }} trigger={['click']}>
+                    <Button type='primary' icon={<PlusOutlined />}>
+                      {t('skills_add_btn')}
+                    </Button>
+                  </Dropdown>
+                )}
+              </Empty>
+            </div>
+          ) : (
+            <div className='skills-grid grid grid-cols-1 gap-4 pb-8 md:grid-cols-2 xl:grid-cols-3'>
+              {filteredSkills.map(skill => {
+                const key = getSkillKey(skill);
+                const enabled = isSkillEnabled(skill);
+                const authorLabel = formatAuthor(skill.author);
+                const isOfficial = skill.type === 'official';
+
+                return (
+                  <article
+                    key={key}
+                    onClick={() => handleCardClick(skill)}
+                    className={`skills-card group flex h-full cursor-pointer flex-col p-5 ${
+                      enabled ? '' : 'skills-card-disabled'
+                    }`}
+                  >
+                    {/* Card Header */}
+                    <div className='mb-3 flex items-start justify-between gap-3'>
+                      <div className='flex min-w-0 flex-1 items-center gap-3'>
+                        <span className='skills-card-icon' aria-hidden='true'>
+                          {getSkillIcon(skill)}
+                        </span>
+                        <div className='min-w-0 flex-1'>
+                          <Tooltip title={skill.name}>
+                            <h2 className='skills-card-title m-0 truncate text-[15px] font-semibold leading-snug'>
+                              {skill.name}
+                            </h2>
+                          </Tooltip>
+                        </div>
+                      </div>
+                      <div className='shrink-0 pt-0.5' onClick={e => e.stopPropagation()}>
+                        <Switch
+                          size='small'
+                          checked={enabled}
+                          loading={!!togglingMap[key]}
+                          onChange={checked => handleToggle(skill, checked)}
+                        />
+                      </div>
+                    </div>
+
+                    {/* Description */}
+                    <p className='skills-card-desc mb-4 line-clamp-3 min-h-[62px] text-[13px] leading-[1.6]'>
+                      {skill.description || t('no_data')}
+                    </p>
+
+                    {/* Footer */}
+                    <div className='skills-card-footer mt-auto flex items-center justify-between gap-2 pt-3'>
+                      <div className='flex min-w-0 flex-wrap items-center gap-1.5'>
+                        <span
+                          className={`skills-badge ${isOfficial ? 'skills-badge-official' : 'skills-badge-custom'}`}
+                        >
+                          {isOfficial ? t('skills_official_tag') : t('skills_custom_tag')}
+                        </span>
+                        {!enabled && (
+                          <span className='skills-badge skills-badge-muted'>{t('skills_status_disabled')}</span>
+                        )}
+                        {authorLabel && <span className='skills-meta-text truncate text-xs'>{authorLabel}</span>}
+                      </div>
+
+                      <div className='flex shrink-0 items-center gap-1'>
+                        <span className='skills-card-detail-link inline-flex items-center gap-1 text-xs font-medium'>
+                          <span>{t('skills_view_detail')}</span>
+                          <RightOutlined className='text-[10px]' />
+                        </span>
+                        <div onClick={e => e.stopPropagation()}>
+                          <Dropdown
+                            trigger={['click']}
+                            placement='bottomRight'
+                            menu={{
+                              items: [
+                                {
+                                  key: 'detail',
+                                  icon: <EyeOutlined />,
+                                  label: t('skills_view_detail'),
+                                },
+                                {
+                                  key: 'try',
+                                  icon: <PlayCircleOutlined />,
+                                  label: t('skills_try_btn'),
+                                },
+                                { type: 'divider' },
+                                {
+                                  key: 'delete',
+                                  icon: <DeleteOutlined />,
+                                  label: t('Delete'),
+                                  danger: true,
+                                  disabled: skill.deletable === false,
+                                },
+                              ],
+                              onClick: ({ key: actionKey, domEvent }) => {
+                                domEvent.stopPropagation();
+                                if (actionKey === 'detail') handleCardClick(skill);
+                                else if (actionKey === 'try') handleTrySkill(skill);
+                                else if (actionKey === 'delete') handleDeleteSkill(skill);
+                              },
+                            }}
+                          >
+                            <button
+                              type='button'
+                              aria-label={skill.name}
+                              className='skills-card-more-btn inline-flex h-7 w-7 items-center justify-center rounded-md border-0 bg-transparent'
+                            >
+                              <EllipsisOutlined />
+                            </button>
+                          </Dropdown>
+                        </div>
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </Spin>
+      </div>
 
       {/* Detail Modal */}
       <Modal
@@ -539,56 +741,85 @@ function Skills() {
         width='80vw'
         style={{ maxWidth: 1000, top: 40 }}
         closable={false}
+        rootClassName='skills-detail-modal'
         styles={{ body: { padding: 0 } }}
         destroyOnClose
       >
         {/* Modal Header */}
-        <div className='flex items-center justify-between px-5 py-3 border-b border-gray-100 dark:border-gray-700'>
-          <div className='flex items-center gap-2'>
-            <span className='font-semibold text-base text-gray-900 dark:text-white'>
-              {selectedSkill?.name || ''}.skill
-            </span>
-            <Tag color='blue' className='text-xs'>
-              {t('skills_detail_tag')}
-            </Tag>
+        <div className='skills-detail-header flex items-center justify-between gap-3 px-5 py-3.5'>
+          <div className='flex min-w-0 items-center gap-2.5'>
+            {selectedSkill && (
+              <span className='skills-card-icon skills-detail-icon' aria-hidden='true'>
+                {getSkillIcon(selectedSkill)}
+              </span>
+            )}
+            <span className='skills-detail-title truncate text-base font-semibold'>{selectedSkill?.name || ''}</span>
+            {selectedSkill && (
+              <span
+                className={`skills-badge ${
+                  selectedSkill.type === 'official' ? 'skills-badge-official' : 'skills-badge-custom'
+                }`}
+              >
+                {selectedSkill.type === 'official' ? t('skills_official_tag') : t('skills_custom_tag')}
+              </span>
+            )}
           </div>
-          <div className='flex items-center gap-2'>
-            <Button type='default' size='small'>
-              {t('skills_try_btn')}
-            </Button>
+          <div className='flex shrink-0 items-center gap-2'>
+            {selectedSkill && (
+              <Button
+                type='primary'
+                size='small'
+                icon={<PlayCircleOutlined />}
+                onClick={() => handleTrySkill(selectedSkill)}
+              >
+                {t('skills_try_btn')}
+              </Button>
+            )}
             {selectedSkill && (
               <Dropdown
                 trigger={['click']}
+                placement='bottomRight'
                 menu={{
                   items: [
                     {
                       key: 'delete',
+                      icon: <DeleteOutlined />,
                       label: t('Delete'),
                       danger: true,
                       disabled: selectedSkill.deletable === false,
                     },
                   ],
-                  onClick: ({ key, domEvent }) => {
+                  onClick: ({ key: actionKey, domEvent }) => {
                     domEvent.stopPropagation();
-                    if (key === 'delete') handleDeleteSkill(selectedSkill);
+                    if (actionKey === 'delete') handleDeleteSkill(selectedSkill);
                   },
                 }}
               >
-                <EllipsisOutlined className='p-1 hover:bg-gray-100 dark:hover:bg-gray-700 rounded cursor-pointer' />
+                <button
+                  type='button'
+                  aria-label='More'
+                  className='skills-modal-icon-btn inline-flex h-7 w-7 items-center justify-center rounded-md'
+                >
+                  <EllipsisOutlined />
+                </button>
               </Dropdown>
             )}
-            <CloseOutlined
-              className='p-1 hover:bg-gray-100 dark:hover:bg-gray-700 rounded cursor-pointer'
+            <button
+              type='button'
+              aria-label='Close'
               onClick={handleCloseDetail}
-            />
+              className='skills-modal-icon-btn inline-flex h-7 w-7 items-center justify-center rounded-md'
+            >
+              <CloseOutlined />
+            </button>
           </div>
         </div>
 
         {/* Modal Body */}
         <Spin spinning={detailLoading}>
-          <div className='flex' style={{ minHeight: 480 }}>
+          <div className='flex flex-col md:flex-row' style={{ minHeight: 480 }}>
             {/* Left sidebar — file tree */}
-            <div className='w-[220px] border-r border-gray-100 dark:border-gray-700 p-3 overflow-y-auto bg-gray-50 dark:bg-[#2a2f38]'>
+            <div className='skills-detail-sidebar w-full overflow-y-auto p-3 md:w-[230px] md:shrink-0'>
               {treeData.length > 0 ? (
                 <Tree
                   showLine
@@ -598,21 +829,24 @@ function Skills() {
                   className='bg-transparent'
                 />
               ) : (
-                <div className='text-gray-400 text-sm text-center mt-8'>{t('skills_loading')}</div>
+                <div className='skills-meta-text mt-8 text-center text-sm'>{t('skills_loading')}</div>
               )}
             </div>
 
             {/* Right content area */}
-            <div className='flex-1 overflow-y-auto p-6' style={{ maxHeight: 'calc(80vh - 100px)' }}>
+            <div
+              className='skills-detail-content flex-1 overflow-y-auto p-6'
+              style={{ maxHeight: 'calc(80vh - 100px)' }}
+            >
               {skillDetail ? (
                 <>
                   {/* YAML frontmatter block */}
                   {skillDetail.frontmatter && (
-                    <div className='mb-6 rounded-lg bg-gray-50 dark:bg-[#2a2f38] border border-gray-200 dark:border-gray-700 overflow-hidden'>
-                      <div className='flex items-center justify-between px-4 py-2 border-b border-gray-200 dark:border-gray-700'>
-                        <Tag className='text-xs m-0'>YAML</Tag>
+                    <div className='skills-detail-yaml mb-6 overflow-hidden rounded-lg'>
+                      <div className='skills-detail-yaml-header flex items-center justify-between px-4 py-2'>
+                        <Tag className='m-0 text-xs'>YAML</Tag>
                       </div>
-                      <pre className='p-4 m-0 text-sm font-mono text-gray-800 dark:text-gray-200 overflow-x-auto whitespace-pre-wrap'>
+                      <pre className='skills-detail-yaml-pre m-0 overflow-x-auto whitespace-pre-wrap p-4 font-mono text-sm'>
                         <code>{skillDetail.frontmatter}</code>
                       </pre>
                     </div>
@@ -634,7 +868,7 @@ function Skills() {
                 </>
               ) : (
                 !detailLoading && (
-                  <div className='flex items-center justify-center h-full text-gray-400'>
+                  <div className='skills-meta-text flex h-full items-center justify-center'>
                     {t('skills_select_file_tip')}
                   </div>
                 )
@@ -643,6 +877,7 @@ function Skills() {
           </div>
         </Spin>
       </Modal>
+
       {/* Upload Modal */}
       <Modal
         open={uploadOpen}
@@ -664,10 +899,12 @@ function Skills() {
               <InboxOutlined />
             </p>
             <p className='text-base font-medium'>{t('skills_upload_dragger_text')}</p>
-            <p className='text-sm text-gray-400 mt-1'>{t('skills_upload_format_tip')}</p>
+            <p className='mt-1 text-sm text-gray-400'>{t('skills_upload_format_tip')}</p>
           </Upload.Dragger>
         </div>
       </Modal>
+
+      {/* GitHub Import Modal */}
       <Modal
         title={null}
         open={importModalVisible}
@@ -683,23 +920,23 @@ function Skills() {
         width={560}
         destroyOnClose
       >
-        <div className='flex items-center gap-3 pt-5 pb-4 border-b border-gray-100 dark:border-gray-700 mb-4'>
+        <div className='mb-4 flex items-center gap-3 border-b border-gray-200/70 pt-5 pb-4 dark:border-white/10'>
           <div
-            className='flex items-center justify-center w-10 h-10 rounded-xl'
+            className='flex h-10 w-10 items-center justify-center rounded-xl'
             style={{ background: token.colorPrimaryBg }}
           >
             <GithubOutlined style={{ fontSize: 20, color: token.colorPrimary }} />
           </div>
           <div>
-            <h3 className='text-base font-semibold text-gray-900 dark:text-white m-0 leading-tight'>
+            <h3 className='m-0 text-base font-semibold leading-tight text-gray-900 dark:text-white'>
               {t('skills_import_modal_title')}
             </h3>
-            <p className='text-xs text-gray-400 dark:text-gray-500 m-0 mt-0.5'>{t('skills_import_github_desc')}</p>
+            <p className='m-0 mt-0.5 text-xs text-gray-500 dark:text-gray-400'>{t('skills_import_github_desc')}</p>
           </div>
         </div>
 
         <div
-          className='rounded-lg px-3 py-2.5 mb-4'
+          className='mb-4 rounded-lg px-3 py-2.5'
           style={{
             background: token.colorInfoBg,
             borderLeft: `3px solid ${token.colorInfo}`,
@@ -708,7 +945,7 @@ function Skills() {
           <span className='text-xs leading-relaxed' style={{ color: token.colorInfoText }}>
             {t('skills_import_hint')}{' '}
             <code
-              className='px-1 py-0.5 rounded text-[11px]'
+              className='rounded px-1 py-0.5 text-[11px]'
               style={{
                 background: token.colorInfoBgHover,
                 color: token.colorInfoActive,
@@ -725,9 +962,9 @@ function Skills() {
           <Form.Item
             name='github_url'
             label={
-              <span className='font-medium text-sm text-gray-700 dark:text-gray-300'>
+              <span className='text-sm font-medium text-gray-700 dark:text-gray-200'>
                 {t('skills_import_folder_label')}
-                <span className='font-normal text-gray-400 dark:text-gray-500 ml-1'>
+                <span className='ml-1 font-normal text-gray-400 dark:text-gray-400'>
                   {t('skills_import_folder_hint')}
                 </span>
               </span>
@@ -736,9 +973,9 @@ function Skills() {
             className='mb-2'
             extra={
               <div className='mt-2 flex flex-col gap-1'>
-                <span className='text-xs text-gray-400 dark:text-gray-500'>{t('skills_import_example_label')}</span>
+                <span className='text-xs text-gray-400'>{t('skills_import_example_label')}</span>
                 <code
-                  className='text-xs px-2 py-1 rounded block w-fit'
+                  className='block w-fit rounded px-2 py-1 text-xs'
                   style={{
                     background: token.colorFillQuaternary,
                     color: token.colorTextSecondary,
@@ -748,7 +985,7 @@ function Skills() {
                   https://github.com/owner/repo/tree/main
                 </code>
                 <code
-                  className='text-xs px-2 py-1 rounded block w-fit'
+                  className='block w-fit rounded px-2 py-1 text-xs'
                   style={{
                     background: token.colorFillQuaternary,
                     color: token.colorTextSecondary,
@@ -772,17 +1009,17 @@ function Skills() {
           </Form.Item>
 
           {githubUrlValue.trim().length > 0 && (
-            <div className='flex items-center gap-1.5 mt-1'>
+            <div className='mt-1 flex items-center gap-1.5'>
               {isValidGithubUrl(githubUrlValue) ? (
                 <>
-                  <span className='inline-block w-1.5 h-1.5 rounded-full' style={{ background: token.colorSuccess }} />
+                  <span className='inline-block h-1.5 w-1.5 rounded-full' style={{ background: token.colorSuccess }} />
                   <span className='text-xs' style={{ color: token.colorSuccess }}>
                     {t('skills_import_url_valid')}
                   </span>
                 </>
               ) : (
                 <>
-                  <span className='inline-block w-1.5 h-1.5 rounded-full' style={{ background: token.colorWarning }} />
+                  <span className='inline-block h-1.5 w-1.5 rounded-full' style={{ background: token.colorWarning }} />
                   <span className='text-xs' style={{ color: token.colorWarning }}>
                     {t('skills_import_url_invalid')}
                   </span>
@@ -792,7 +1029,7 @@ function Skills() {
           )}
         </Form>
       </Modal>
-    </ConstructLayout>
+    </main>
   );
 }
 

@@ -1,6 +1,7 @@
 import { ChatContext } from '@/app/chat-context';
 import { useReactRunManager } from '@/app/react-run-manager';
 import ModelSelector from '@/components/chat/header/model-selector';
+import { useInterfaceStyle } from '@/hooks/use-interface-style';
 import { ColumnAnalysis, PreprocessingResult, analyzeDataset } from '@/new-components/analysis';
 import { ChartConfig, ChartType } from '@/new-components/charts';
 import ContextUsageBar from '@/new-components/chat/content/ContextUsageBar';
@@ -23,6 +24,7 @@ import { useConfirmPolling } from '@/new-components/connector/useConfirmPolling'
 import FromTaskBanner from '@/new-components/scheduled-task/FromTaskBanner';
 import { listScenes, type AskDataQueryResponse, type SceneSummary } from '@/utils/ask-data';
 import axios from '@/utils/ctx-axios';
+import { isSlateLightStyle, isSlateStyle, isWorkbenchStyle } from '@/utils/interface-style';
 import {
   ArrowUpOutlined,
   BarChartOutlined,
@@ -1035,6 +1037,10 @@ interface Artifact {
   mimeType?: string;
   size?: number;
   filePath?: string;
+  rowCount?: number;
+  columnCount?: number;
+  sceneName?: string;
+  truncated?: boolean;
   // Chart-specific metadata
   chartType?: ChartType;
   chartConfig?: Partial<ChartConfig>;
@@ -1152,6 +1158,7 @@ const convertToManusFormat = (
       actionLower === 'load_skill'
     )
       return 'skill';
+    if (actionLower === 'code_interpreter' || actionLower === 'execute_analysis') return 'python';
     if (actionLower === 'shell_interpreter') return 'bash';
     if (actionLower === 'ask_data_stage') return 'task';
     if (actionLower === 'final_response_thought') return 'task';
@@ -1199,6 +1206,126 @@ const convertToManusFormat = (
     return title === 'thinking' || title === '思考中' || title === '正在思考中';
   };
 
+  const hasAskDataInTurn = execution.steps.some(candidate => {
+    const a = String(candidate.action || '').toLowerCase();
+    return a === 'ask_data_query' || a === 'ask_data_stage' || Boolean(candidate.askDataCallId);
+  });
+
+  const resolveCodeStepPresentation = (
+    rawStep: ExecutionStep,
+    displayStep: ExecutionStep,
+    mappedStatus: 'pending' | 'running' | 'completed' | 'error' | 'cancelled',
+    cleanDetail?: string,
+  ): { title: string; detail?: string; badgeLabel?: string } | null => {
+    const actionLower = String(displayStep.action || '').toLowerCase();
+    const rawTitleLower = String(displayStep.title || '')
+      .trim()
+      .toLowerCase();
+    const isCodeStep =
+      actionLower === 'code_interpreter' ||
+      actionLower === 'execute_analysis' ||
+      rawTitleLower === 'code_interpreter' ||
+      rawTitleLower === 'execute_analysis';
+    if (!isCodeStep) return null;
+
+    const stepOutputs = execution.outputs[rawStep.id] || [];
+    let codeText = '';
+    if (displayStep.actionInput) {
+      if (typeof displayStep.actionInput === 'string') {
+        try {
+          const parsed = JSON.parse(displayStep.actionInput);
+          codeText = typeof parsed?.code === 'string' ? parsed.code : displayStep.actionInput;
+        } catch {
+          codeText = displayStep.actionInput;
+        }
+      } else if (typeof displayStep.actionInput?.code === 'string') {
+        codeText = displayStep.actionInput.code;
+      }
+    }
+    if (!codeText) {
+      const codeOutput = stepOutputs.find(o => o.output_type === 'code');
+      if (codeOutput && typeof codeOutput.content === 'string') {
+        codeText = codeOutput.content;
+      }
+    }
+
+    const hasImageOutput = stepOutputs.some(o => o.output_type === 'image');
+    const isChartStep = hasImageOutput || /\b(?:matplotlib|pyplot|seaborn|plotly|savefig|plt\.)\b/i.test(codeText);
+    const isAskDataMetricStep =
+      !isChartStep && (hasAskDataInTurn || /(?:ASK_DATA_FILES|LATEST_ASK_DATA_FILE|ask_data_)/i.test(codeText));
+
+    const isPlaceholderDetail =
+      !cleanDetail ||
+      cleanDetail === 'Thought/Action/Observation' ||
+      /^Action:\s*(?:code_interpreter|execute_analysis)$/i.test(cleanDetail);
+
+    if (isChartStep) {
+      return {
+        badgeLabel: '图表绘制',
+        title:
+          mappedStatus === 'running' || mappedStatus === 'pending'
+            ? '图表生成中'
+            : mappedStatus === 'error'
+              ? '图表生成失败'
+              : mappedStatus === 'cancelled'
+                ? '图表生成已取消'
+                : '图表生成完成',
+        detail: isPlaceholderDetail
+          ? mappedStatus === 'running' || mappedStatus === 'pending'
+            ? '正在根据数据绘制可视化图表'
+            : mappedStatus === 'error'
+              ? '点击节点查看图表生成错误详情'
+              : mappedStatus === 'cancelled'
+                ? '图表生成已取消'
+                : '点击节点查看脚本与生成图表'
+          : cleanDetail,
+      };
+    }
+
+    if (isAskDataMetricStep) {
+      return {
+        badgeLabel: '数据分析',
+        title:
+          mappedStatus === 'running' || mappedStatus === 'pending'
+            ? '指标计算中'
+            : mappedStatus === 'error'
+              ? '指标计算失败'
+              : mappedStatus === 'cancelled'
+                ? '指标计算已取消'
+                : '指标计算完成',
+        detail: isPlaceholderDetail
+          ? mappedStatus === 'running' || mappedStatus === 'pending'
+            ? '正在基于查询数据执行统计与指标计算'
+            : mappedStatus === 'error'
+              ? '点击节点查看计算错误详情'
+              : mappedStatus === 'cancelled'
+                ? '指标计算已取消'
+                : '点击节点查看计算过程与指标结果'
+          : cleanDetail,
+      };
+    }
+
+    return {
+      title:
+        mappedStatus === 'running' || mappedStatus === 'pending'
+          ? '代码执行中'
+          : mappedStatus === 'error'
+            ? '代码执行失败'
+            : mappedStatus === 'cancelled'
+              ? '代码执行已取消'
+              : '代码执行完成',
+      detail: isPlaceholderDetail
+        ? mappedStatus === 'running' || mappedStatus === 'pending'
+          ? '正在运行 Python 脚本'
+          : mappedStatus === 'error'
+            ? '点击节点查看执行错误详情'
+            : mappedStatus === 'cancelled'
+              ? '代码执行已取消'
+              : '点击节点查看代码与执行结果'
+        : cleanDetail,
+    };
+  };
+
   // Group steps into sections (for now, create one section with all steps)
   // In a more advanced version, you could group by phase/category
   const steps: ManusExecutionStep[] = execution.steps
@@ -1216,16 +1343,21 @@ const convertToManusFormat = (
     .map(step => {
       const displayStep = normalizeAskDataStepRecord(step, sceneNameById);
       const cleanDetail = displayStep.detail?.replace(/^Thought:.*\n?/gm, '').trim();
+      const mappedStatus = getStepStatus(step.status);
+      const codePresentation = resolveCodeStepPresentation(step, displayStep, mappedStatus, cleanDetail);
+      const finalTitle = codePresentation?.title || displayStep.title || `Step ${step.step}`;
+      const finalDetail = codePresentation ? codePresentation.detail : cleanDetail;
       return {
         id: step.id,
         type: getStepType(displayStep.title, displayStep.action),
-        title: displayStep.title || `Step ${step.step}`,
-        subtitle: cleanDetail?.split('\n')[0]?.slice(0, 80),
-        description: cleanDetail || undefined,
+        title: finalTitle,
+        subtitle: finalDetail?.split('\n')[0]?.slice(0, 80),
+        description: finalDetail || undefined,
         parentId: displayStep.action === 'final_response' ? undefined : step.parentId,
         action: displayStep.action,
         phase: (displayStep as any).phase,
-        status: getStepStatus(step.status),
+        badgeLabel: codePresentation?.badgeLabel,
+        status: mappedStatus,
         errorMessage: step.errorMessage,
         retryResolved: step.retryResolved,
         durationMs: step.durationMs,
@@ -1252,13 +1384,17 @@ const convertToManusFormat = (
     if (step && !isCompletedThinkingPlaceholder(step)) {
       const displayStep = normalizeAskDataStepRecord(step, sceneNameById);
       const cleanDetail = displayStep.detail?.replace(/^Thought:.*\n?/gm, '').trim();
+      const mappedStatus = getStepStatus(step.status);
+      const codePresentation = resolveCodeStepPresentation(step, displayStep, mappedStatus, cleanDetail);
+      const activeTitle = codePresentation?.title || displayStep.title || `Step ${step.step}`;
+      const activeDetail = codePresentation ? codePresentation.detail : cleanDetail;
       activeStep = {
         id: step.id,
         type: getStepType(displayStep.title, displayStep.action),
-        title: displayStep.title || `Step ${step.step}`,
-        subtitle: cleanDetail?.split('\n')[0]?.slice(0, 80),
-        status: getStepStatus(step.status),
-        detail: cleanDetail,
+        title: activeTitle,
+        subtitle: activeDetail?.split('\n')[0]?.slice(0, 80),
+        status: mappedStatus,
+        detail: activeDetail,
         action: displayStep.action,
         actionInput: displayStep.actionInput,
       };
@@ -1284,7 +1420,8 @@ const Playground: NextPage = () => {
   const runManager = useReactRunManager();
   const { t: translate } = useTranslation();
   const t = translate as unknown as (key: string, options?: Record<string, unknown>) => string;
-  const { model, setModel } = useContext(ChatContext);
+  const { model, setModel, resetModelToDefault } = useContext(ChatContext);
+  const interfaceStyle = useInterfaceStyle();
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false);
   const [askDataSceneNameById, setAskDataSceneNameById] = useState<AskDataSceneNameLookup>({});
@@ -1872,22 +2009,30 @@ const Playground: NextPage = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
 
+  const initializedNewChatModelRef = useRef(false);
+
   useEffect(() => {
     if (!router.isReady || router.pathname !== '/') return;
     const rawConvId = router.query.id;
     const convId = Array.isArray(rawConvId) ? rawConvId[0] : rawConvId;
+    if (!convId && !initializedNewChatModelRef.current) {
+      initializedNewChatModelRef.current = true;
+      resetModelToDefault();
+    }
     if (convId && convId !== conversationId) {
+      initializedNewChatModelRef.current = true;
       void loadConversation(convId);
     } else if (!convId && conversationId) {
       historyLoadSeqRef.current += 1;
       setHistoryLoading(false);
-      // URL 中 id 消失（如点击 new_task / 探索广场），清空当前会话状态
+      // URL 中 id 消失（如点击 new_task / 探索广场），清空当前会话状态并恢复默认模型
       setConversationId(null);
       resetConversationSurface();
+      resetModelToDefault();
     }
     // Only route-id changes should drive history switching; depending on conversationId would clear new chats created on `/`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [router.isReady, router.query.id, resetConversationSurface]);
+  }, [router.isReady, router.query.id, resetConversationSurface, resetModelToDefault]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -1897,11 +2042,12 @@ const Playground: NextPage = () => {
       setHistoryLoading(false);
       setConversationId(null);
       resetConversationSurface();
+      resetModelToDefault();
     };
 
     window.addEventListener(CHAT_NEW_TASK_EVENT, handleNewTask);
     return () => window.removeEventListener(CHAT_NEW_TASK_EVENT, handleNewTask);
-  }, [resetConversationSurface]);
+  }, [resetConversationSurface, resetModelToDefault]);
 
   useEffect(() => {
     const lastView = [...messages].reverse().find(msg => msg.role === 'view');
@@ -2435,6 +2581,11 @@ const Playground: NextPage = () => {
               stepId: step.id,
               downloadable: true,
               size: output.content?.size,
+              filePath: output.content?.file_path || output.content?.path,
+              rowCount: typeof output.content?.row_count === 'number' ? output.content.row_count : undefined,
+              columnCount: typeof output.content?.column_count === 'number' ? output.content.column_count : undefined,
+              sceneName: typeof output.content?.scene_name === 'string' ? output.content.scene_name : undefined,
+              truncated: Boolean(output.content?.truncated),
             });
           } else if (output.output_type === 'html') {
             const htmlContent =
@@ -4163,7 +4314,11 @@ const Playground: NextPage = () => {
     <ConfigProvider
       theme={{
         token: {
-          colorPrimary: '#000000',
+          colorPrimary: isSlateStyle(interfaceStyle)
+            ? '#5B8FD9'
+            : isSlateLightStyle(interfaceStyle)
+              ? '#3E73C4'
+              : '#000000',
         },
       }}
     >
@@ -4187,155 +4342,163 @@ const Playground: NextPage = () => {
               <div
                 className={`dashboard-chat-primary-panel ${rightPanelCollapsed ? 'dashboard-chat-panel-collapsed flex-1 max-w-[800px] border-r-0' : 'dashboard-chat-panel-open flex-[2] min-w-0 border-r border-gray-200/80 dark:border-gray-800'} flex flex-col overflow-hidden bg-white dark:bg-[#111217] relative`}
               >
-                <div className='flex-1 min-h-0 overflow-y-auto'>
-                  {rounds.map((round, roundIndex) => {
-                    const isLastRound = roundIndex === rounds.length - 1;
-                    const isSelected = round.viewMsg?.id === selectedViewMsgId;
+                <div className='slate-chat-scroll flex-1 min-h-0 overflow-y-auto'>
+                  <div className='slate-chat-scroll-inner'>
+                    {rounds.map((round, roundIndex) => {
+                      const isLastRound = roundIndex === rounds.length - 1;
+                      const isSelected = round.viewMsg?.id === selectedViewMsgId;
 
-                    const execution = round.viewMsg?.id ? executionMap[round.viewMsg.id] : undefined;
-                    const {
-                      sections,
-                      activeStep: _activeStep,
-                      outputs: _outputs,
-                      stepThoughts,
-                    } = convertToManusFormat(execution, round.humanMsg?.context, t, askDataSceneNameById);
-                    const isWorking =
-                      (isLastRound &&
-                        (round.viewMsg?.thinking || execution?.steps.some(s => s.status === 'running'))) ||
-                      false;
+                      const execution = round.viewMsg?.id ? executionMap[round.viewMsg.id] : undefined;
+                      const {
+                        sections,
+                        activeStep: _activeStep,
+                        outputs: _outputs,
+                        stepThoughts,
+                      } = convertToManusFormat(execution, round.humanMsg?.context, t, askDataSceneNameById);
+                      const isWorking =
+                        (isLastRound &&
+                          (round.viewMsg?.thinking || execution?.steps.some(s => s.status === 'running'))) ||
+                        false;
 
-                    const roundAssistantText = isLastRound
-                      ? streamingSummary || round.viewMsg?.context || undefined
-                      : round.viewMsg?.context || undefined;
+                      const roundAssistantText = isLastRound
+                        ? streamingSummary || round.viewMsg?.context || undefined
+                        : round.viewMsg?.context || undefined;
 
-                    return (
-                      <div key={round.viewMsg?.id || round.humanMsg?.id || `round-${roundIndex}`}>
-                        <ManusLeftPanel
-                          sections={sections}
-                          activeStepId={isSelected ? selectedStepId || execution?.activeStepId : undefined}
-                          onStepClick={(stepId, _sectionId) => {
-                            if (round.viewMsg?.id) {
-                              setActiveViewMsgId(round.viewMsg.id);
-                              setSelectedStepId(stepId);
-                              setRightPanelCollapsed(false);
-                              setRightPanelView('execution');
-                              setExecutionMap(prev => ({
-                                ...prev,
-                                [round.viewMsg!.id!]: {
-                                  ...prev[round.viewMsg!.id!],
-                                  activeStepId: stepId,
-                                },
-                              }));
-                            }
-                          }}
-                          isWorking={isWorking}
-                          userQuery={round.humanMsg?.context}
-                          attachedFile={round.humanMsg?.attachedFile}
-                          attachedFiles={round.humanMsg?.attachedFiles}
-                          attachedKnowledge={round.humanMsg?.attachedKnowledge}
-                          attachedSkill={round.humanMsg?.attachedSkill}
-                          attachedDb={round.humanMsg?.attachedDb}
-                          taskPlan={round.viewMsg?.taskPlan}
-                          runStatus={round.viewMsg?.runStatus}
-                          terminationReason={round.viewMsg?.terminationReason}
-                          errorMessage={round.viewMsg?.errorMessage}
-                          attachedConnectors={round.humanMsg?.attachedConnectors}
-                          assistantText={roundAssistantText}
-                          stepThoughts={stepThoughts}
-                          artifacts={artifacts.filter(a => a.messageId === round.viewMsg?.id)}
-                          onArtifactClick={artifact => {
-                            if (round.viewMsg?.id) setActiveViewMsgId(round.viewMsg.id);
-                            setRightPanelCollapsed(false);
-                            if (artifact.type === 'html') {
-                              setPreviewArtifact(artifact as Artifact);
-                              setRightPanelView('html-preview');
-                            } else if (artifact.type === 'code' && artifact.stepId) {
-                              setSelectedStepId(artifact.stepId);
-                              setRightPanelView('execution');
-                              if (round.viewMsg?.id && execution) {
+                      return (
+                        <div key={round.viewMsg?.id || round.humanMsg?.id || `round-${roundIndex}`}>
+                          <ManusLeftPanel
+                            sections={sections}
+                            showStandaloneAnswer={isWorkbenchStyle(interfaceStyle)}
+                            activeStepId={isSelected ? selectedStepId || execution?.activeStepId : undefined}
+                            onStepClick={(stepId, _sectionId) => {
+                              if (round.viewMsg?.id) {
+                                setActiveViewMsgId(round.viewMsg.id);
+                                setSelectedStepId(stepId);
+                                setRightPanelCollapsed(false);
+                                setRightPanelView('execution');
                                 setExecutionMap(prev => ({
                                   ...prev,
                                   [round.viewMsg!.id!]: {
                                     ...prev[round.viewMsg!.id!],
-                                    activeStepId: artifact.stepId!,
+                                    activeStepId: stepId,
                                   },
                                 }));
                               }
-                            } else if (artifact.type === 'file') {
-                              // Image file artifacts: preview instead of download
-                              if (/\.(png|jpg|jpeg|gif|webp|svg|bmp)$/i.test(artifact.name)) {
+                            }}
+                            isWorking={isWorking}
+                            userQuery={round.humanMsg?.context}
+                            attachedFile={round.humanMsg?.attachedFile}
+                            attachedFiles={round.humanMsg?.attachedFiles}
+                            attachedKnowledge={round.humanMsg?.attachedKnowledge}
+                            attachedSkill={round.humanMsg?.attachedSkill}
+                            attachedDb={round.humanMsg?.attachedDb}
+                            taskPlan={round.viewMsg?.taskPlan}
+                            runStatus={round.viewMsg?.runStatus}
+                            terminationReason={round.viewMsg?.terminationReason}
+                            errorMessage={round.viewMsg?.errorMessage}
+                            attachedConnectors={round.humanMsg?.attachedConnectors}
+                            assistantText={roundAssistantText}
+                            stepThoughts={stepThoughts}
+                            artifacts={artifacts.filter(a => a.messageId === round.viewMsg?.id)}
+                            onArtifactClick={artifact => {
+                              if (round.viewMsg?.id) setActiveViewMsgId(round.viewMsg.id);
+                              setRightPanelCollapsed(false);
+                              if (artifact.type === 'html') {
+                                setPreviewArtifact(artifact as Artifact);
+                                setRightPanelView('html-preview');
+                              } else if (artifact.type === 'code' && artifact.stepId) {
+                                setSelectedStepId(artifact.stepId);
+                                setRightPanelView('execution');
+                                if (round.viewMsg?.id && execution) {
+                                  setExecutionMap(prev => ({
+                                    ...prev,
+                                    [round.viewMsg!.id!]: {
+                                      ...prev[round.viewMsg!.id!],
+                                      activeStepId: artifact.stepId!,
+                                    },
+                                  }));
+                                }
+                              } else if (artifact.type === 'file') {
+                                const artifactFilePath =
+                                  artifact.filePath || artifact.content?.file_path || artifact.content?.path || '';
+                                // Image & CSV file artifacts: preview in right panel instead of forced download
+                                if (/\.(png|jpg|jpeg|gif|webp|svg|bmp)$/i.test(artifact.name)) {
+                                  setPreviewArtifact(artifact as Artifact);
+                                  setRightPanelView('image-preview');
+                                } else if (/\.csv$/i.test(artifact.name) || /\.csv$/i.test(artifactFilePath)) {
+                                  setPreviewArtifact(artifact as Artifact);
+                                  setRightPanelView('csv-preview');
+                                } else {
+                                  downloadArtifact(artifact as Artifact);
+                                }
+                              } else if (artifact.type === 'image') {
                                 setPreviewArtifact(artifact as Artifact);
                                 setRightPanelView('image-preview');
-                              } else {
-                                downloadArtifact(artifact as Artifact);
                               }
-                            } else if (artifact.type === 'image') {
-                              setPreviewArtifact(artifact as Artifact);
-                              setRightPanelView('image-preview');
-                            }
-                          }}
-                          onArtifactDownload={artifact => downloadArtifact(artifact as Artifact)}
-                          onViewAllFiles={() => {
-                            if (round.viewMsg?.id) setActiveViewMsgId(round.viewMsg.id);
-                            setRightPanelCollapsed(false);
-                            setRightPanelView('files');
-                          }}
-                          isCollapsed={false}
-                          createdSkillName={createdSkillNames[round.viewMsg?.id || '']}
-                          onSkillCardClick={_skillName => {
-                            if (round.viewMsg?.id) setActiveViewMsgId(round.viewMsg.id);
-                            setRightPanelCollapsed(false);
-                            setRightPanelView('skill-preview');
-                            // Find the package_skill step and select it so right panel shows SkillCardRenderer
-                            if (execution) {
-                              const skillStep = execution.steps.find((s: ExecutionStep) => {
-                                if (s.action !== 'shell_interpreter') return false;
-                                const detailHas =
-                                  s.detail?.includes('package_skill') || s.detail?.includes('init_skill');
-                                const inputHas =
-                                  s.actionInput?.includes('package_skill') || s.actionInput?.includes('init_skill');
-                                const outputTexts = (execution.outputs[s.id] || [])
-                                  .map(o => String(o.content))
-                                  .join(' ');
-                                const outputHas =
-                                  outputTexts.includes('package_skill') ||
-                                  outputTexts.includes('init_skill') ||
-                                  outputTexts.includes('Successfully packaged');
-                                return detailHas || inputHas || outputHas;
-                              });
-                              if (skillStep) {
-                                setSelectedStepId(skillStep.id);
-                                setExecutionMap(prev => ({
-                                  ...prev,
-                                  [round.viewMsg!.id!]: { ...prev[round.viewMsg!.id!], activeStepId: skillStep.id },
-                                }));
+                            }}
+                            onArtifactDownload={artifact => downloadArtifact(artifact as Artifact)}
+                            onViewAllFiles={() => {
+                              if (round.viewMsg?.id) setActiveViewMsgId(round.viewMsg.id);
+                              setRightPanelCollapsed(false);
+                              setRightPanelView('files');
+                            }}
+                            isCollapsed={false}
+                            createdSkillName={createdSkillNames[round.viewMsg?.id || '']}
+                            onSkillCardClick={_skillName => {
+                              if (round.viewMsg?.id) setActiveViewMsgId(round.viewMsg.id);
+                              setRightPanelCollapsed(false);
+                              setRightPanelView('skill-preview');
+                              // Find the package_skill step and select it so right panel shows SkillCardRenderer
+                              if (execution) {
+                                const skillStep = execution.steps.find((s: ExecutionStep) => {
+                                  if (s.action !== 'shell_interpreter') return false;
+                                  const detailHas =
+                                    s.detail?.includes('package_skill') || s.detail?.includes('init_skill');
+                                  const inputHas =
+                                    s.actionInput?.includes('package_skill') || s.actionInput?.includes('init_skill');
+                                  const outputTexts = (execution.outputs[s.id] || [])
+                                    .map(o => String(o.content))
+                                    .join(' ');
+                                  const outputHas =
+                                    outputTexts.includes('package_skill') ||
+                                    outputTexts.includes('init_skill') ||
+                                    outputTexts.includes('Successfully packaged');
+                                  return detailHas || inputHas || outputHas;
+                                });
+                                if (skillStep) {
+                                  setSelectedStepId(skillStep.id);
+                                  setExecutionMap(prev => ({
+                                    ...prev,
+                                    [round.viewMsg!.id!]: { ...prev[round.viewMsg!.id!], activeStepId: skillStep.id },
+                                  }));
+                                }
                               }
-                            }
-                          }}
-                          onSkillDownload={async skillName => {
-                            try {
-                              const base = process.env.API_BASE_URL || '';
-                              const res = await fetch(
-                                `${base}/api/v1/agent/skills/download?skill_name=${encodeURIComponent(skillName)}`,
-                              );
-                              if (!res.ok) throw new Error('Download failed');
-                              const blob = await res.blob();
-                              const url = URL.createObjectURL(blob);
-                              const a = document.createElement('a');
-                              a.href = url;
-                              a.download = `${skillName}.zip`;
-                              document.body.appendChild(a);
-                              a.click();
-                              document.body.removeChild(a);
-                              URL.revokeObjectURL(url);
-                            } catch {
-                              // Download failed silently
-                            }
-                          }}
-                        />
-                      </div>
-                    );
-                  })}
+                            }}
+                            onSkillDownload={async skillName => {
+                              try {
+                                const base = process.env.API_BASE_URL || '';
+                                const res = await fetch(
+                                  `${base}/api/v1/agent/skills/download?skill_name=${encodeURIComponent(skillName)}`,
+                                );
+                                if (!res.ok) throw new Error('Download failed');
+                                const blob = await res.blob();
+                                const url = URL.createObjectURL(blob);
+                                const a = document.createElement('a');
+                                a.href = url;
+                                a.download = `${skillName}.zip`;
+                                document.body.appendChild(a);
+                                a.click();
+                                document.body.removeChild(a);
+                                URL.revokeObjectURL(url);
+                              } catch {
+                                // Download failed silently
+                              }
+                            }}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
 
                 {/* Input Area at Bottom for Chat Mode - Hidden in read-only task replay mode */}
@@ -4374,9 +4537,9 @@ const Playground: NextPage = () => {
                       )}
 
                       {/* Outer Frame - Floating Effect */}
-                      <div className='rounded-2xl w-full relative transition-all duration-300 shadow-[0_12px_32px_rgba(0,0,0,0.1),0_4px_12px_rgba(0,0,0,0.06)] hover:shadow-[0_20px_48px_rgba(0,0,0,0.16),0_8px_24px_rgba(0,0,0,0.08)] dark:shadow-[0_12px_32px_rgba(0,0,0,0.4)] dark:hover:shadow-[0_20px_48px_rgba(0,0,0,0.5)]'>
+                      <div className='slate-composer-frame rounded-2xl w-full relative transition-all duration-300 shadow-[0_12px_32px_rgba(0,0,0,0.1),0_4px_12px_rgba(0,0,0,0.06)] hover:shadow-[0_20px_48px_rgba(0,0,0,0.16),0_8px_24px_rgba(0,0,0,0.08)] dark:shadow-[0_12px_32px_rgba(0,0,0,0.4)] dark:hover:shadow-[0_20px_48px_rgba(0,0,0,0.5)]'>
                         {/* White Inner Box - Clean Glass Card */}
-                        <div className='bg-white/95 backdrop-blur-md dark:bg-[#1e1f24]/95 rounded-2xl border border-gray-100 dark:border-[#33353b] shadow-[inset_0_1px_0_rgba(255,255,255,1)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] p-3 px-4'>
+                        <div className='slate-composer-shell bg-white/95 backdrop-blur-md dark:bg-[#1e1f24]/95 rounded-2xl border border-gray-100 dark:border-[#33353b] shadow-[inset_0_1px_0_rgba(255,255,255,1)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] p-3 px-4'>
                           {taskPlan.length > 0 && (
                             <div className='mb-3'>
                               <TaskPlanCard tasks={taskPlan} embedded />
@@ -4431,7 +4594,7 @@ const Playground: NextPage = () => {
                                     shape='circle'
                                     size='small'
                                     icon={<PlusOutlined />}
-                                    className='flex items-center justify-center text-gray-500 hover:text-violet-600 bg-gradient-to-b from-white to-gray-50 dark:from-[#2a2b2f] dark:to-[#1e1f24] dark:text-gray-300 border border-gray-200/80 dark:border-white/10 shadow-[0_1px_2px_rgba(0,0,0,0.05),inset_0_1px_0_rgba(255,255,255,1)] dark:shadow-[0_1px_2px_rgba(0,0,0,0.2),inset_0_1px_0_rgba(255,255,255,0.05)] hover:-translate-y-[0.5px] hover:shadow-[0_2px_4px_rgba(0,0,0,0.06),inset_0_1px_0_rgba(255,255,255,1)] dark:hover:border-white/20 transition-all flex-shrink-0'
+                                    className='slate-composer-action-btn flex items-center justify-center text-gray-500 hover:text-violet-600 bg-gradient-to-b from-white to-gray-50 dark:from-[#2a2b2f] dark:to-[#1e1f24] dark:text-gray-300 border border-gray-200/80 dark:border-white/10 shadow-[0_1px_2px_rgba(0,0,0,0.05),inset_0_1px_0_rgba(255,255,255,1)] dark:shadow-[0_1px_2px_rgba(0,0,0,0.2),inset_0_1px_0_rgba(255,255,255,0.05)] hover:-translate-y-[0.5px] hover:shadow-[0_2px_4px_rgba(0,0,0,0.06),inset_0_1px_0_rgba(255,255,255,1)] dark:hover:border-white/20 transition-all flex-shrink-0'
                                   />
                                 </Tooltip>
                               </Dropdown>
@@ -4545,9 +4708,9 @@ const Playground: NextPage = () => {
                                     type='text'
                                     shape='circle'
                                     size='small'
-                                    className={`relative flex items-center justify-center flex-shrink-0 transition-all ${
+                                    className={`slate-skill-btn relative flex items-center justify-center flex-shrink-0 transition-all ${
                                       selectedSkill
-                                        ? 'bg-gradient-to-br from-[#a78bfa] to-[#7c3aed] text-white border border-transparent shadow-[0_2px_4px_rgba(139,92,246,0.3),inset_0_1px_0_rgba(255,255,255,0.3)] hover:-translate-y-[0.5px] hover:shadow-[0_4px_8px_rgba(139,92,246,0.4),inset_0_1px_0_rgba(255,255,255,0.3)]'
+                                        ? 'slate-skill-btn-active bg-gradient-to-br from-[#a78bfa] to-[#7c3aed] text-white border border-transparent shadow-[0_2px_4px_rgba(139,92,246,0.3),inset_0_1px_0_rgba(255,255,255,0.3)] hover:-translate-y-[0.5px] hover:shadow-[0_4px_8px_rgba(139,92,246,0.4),inset_0_1px_0_rgba(255,255,255,0.3)]'
                                         : 'text-gray-500 hover:text-violet-600 bg-gradient-to-b from-white to-gray-50 dark:from-[#2a2b2f] dark:to-[#1e1f24] dark:text-gray-300 border border-gray-200/80 dark:border-white/10 shadow-[0_1px_2px_rgba(0,0,0,0.05),inset_0_1px_0_rgba(255,255,255,1)] dark:shadow-[0_1px_2px_rgba(0,0,0,0.2),inset_0_1px_0_rgba(255,255,255,0.05)] hover:-translate-y-[0.5px] hover:shadow-[0_2px_4px_rgba(0,0,0,0.06),inset_0_1px_0_rgba(255,255,255,1)] dark:hover:border-white/20'
                                     }`}
                                   >
@@ -4611,10 +4774,10 @@ const Playground: NextPage = () => {
                                 disabled={!loading && !query.trim() && uploadedFiles.length === 0}
                                 className={`dashboard-chat-send-button group/send relative overflow-hidden border-none shadow-lg flex-shrink-0 h-9 w-9 transition-all duration-200 ${
                                   loading
-                                    ? 'bg-gradient-to-br from-[#ef4444] to-[#dc2626] hover:shadow-red-300/40 hover:shadow-xl hover:scale-105'
+                                    ? 'slate-send-loading bg-gradient-to-br from-[#ef4444] to-[#dc2626] hover:shadow-red-300/40 hover:shadow-xl hover:scale-105'
                                     : query.trim() || uploadedFiles.length > 0
-                                      ? 'bg-gradient-to-br from-[#3b82f6] to-[#2563eb] hover:shadow-blue-300/40 hover:shadow-xl hover:scale-105'
-                                      : 'bg-gray-200 text-gray-400'
+                                      ? 'slate-send-ready bg-gradient-to-br from-[#3b82f6] to-[#2563eb] hover:shadow-blue-300/40 hover:shadow-xl hover:scale-105'
+                                      : 'slate-send-disabled bg-gray-200 text-gray-400'
                                 }`}
                                 style={
                                   loading
@@ -4626,7 +4789,7 @@ const Playground: NextPage = () => {
                               >
                                 {(loading || query.trim() || uploadedFiles.length > 0) && (
                                   <span
-                                    className='absolute inset-0 opacity-0 group-hover/send:opacity-100 transition-opacity duration-300 pointer-events-none'
+                                    className='slate-send-gloss absolute inset-0 opacity-0 group-hover/send:opacity-100 transition-opacity duration-300 pointer-events-none'
                                     style={{
                                       background:
                                         'linear-gradient(105deg, transparent 40%, rgba(255,255,255,0.25) 45%, rgba(255,255,255,0.35) 50%, rgba(255,255,255,0.25) 55%, transparent 60%)',
@@ -4722,10 +4885,18 @@ const Playground: NextPage = () => {
                             }));
                           }
                         } else if (artifact.type === 'file') {
+                          const artifactFilePath =
+                            artifact.filePath || artifact.content?.file_path || artifact.content?.path || '';
                           if (/\.(png|jpg|jpeg|gif|webp|svg|bmp)$/i.test(artifact.name)) {
                             setPreviewArtifact(artifact as Artifact);
                             setRightPanelView('image-preview');
                             setRightPanelCollapsed(false);
+                          } else if (/\.csv$/i.test(artifact.name) || /\.csv$/i.test(artifactFilePath)) {
+                            setPreviewArtifact(artifact as Artifact);
+                            setRightPanelView('csv-preview');
+                            setRightPanelCollapsed(false);
+                          } else {
+                            downloadArtifact(artifact as Artifact);
                           }
                         } else if (artifact.type === 'image') {
                           setPreviewArtifact(artifact as Artifact);
@@ -4733,6 +4904,7 @@ const Playground: NextPage = () => {
                           setRightPanelCollapsed(false);
                         }
                       }}
+                      onArtifactDownload={artifact => downloadArtifact(artifact as Artifact)}
                       panelView={rightPanelView}
                       onPanelViewChange={setRightPanelView}
                       previewArtifact={previewArtifact}
@@ -4862,7 +5034,7 @@ const Playground: NextPage = () => {
                                 shape='circle'
                                 size='small'
                                 icon={<PlusOutlined />}
-                                className='flex items-center justify-center text-gray-500 hover:text-violet-600 bg-gradient-to-b from-white to-gray-50 dark:from-[#2a2b2f] dark:to-[#1e1f24] dark:text-gray-300 border border-gray-200/80 dark:border-white/10 shadow-[0_1px_2px_rgba(0,0,0,0.05),inset_0_1px_0_rgba(255,255,255,1)] dark:shadow-[0_1px_2px_rgba(0,0,0,0.2),inset_0_1px_0_rgba(255,255,255,0.05)] hover:-translate-y-[0.5px] hover:shadow-[0_2px_4px_rgba(0,0,0,0.06),inset_0_1px_0_rgba(255,255,255,1)] dark:hover:border-white/20 transition-all flex-shrink-0'
+                                className='slate-composer-action-btn flex items-center justify-center text-gray-500 hover:text-violet-600 bg-gradient-to-b from-white to-gray-50 dark:from-[#2a2b2f] dark:to-[#1e1f24] dark:text-gray-300 border border-gray-200/80 dark:border-white/10 shadow-[0_1px_2px_rgba(0,0,0,0.05),inset_0_1px_0_rgba(255,255,255,1)] dark:shadow-[0_1px_2px_rgba(0,0,0,0.2),inset_0_1px_0_rgba(255,255,255,0.05)] hover:-translate-y-[0.5px] hover:shadow-[0_2px_4px_rgba(0,0,0,0.06),inset_0_1px_0_rgba(255,255,255,1)] dark:hover:border-white/20 transition-all flex-shrink-0'
                               />
                             </Tooltip>
                           </Dropdown>
@@ -4974,9 +5146,9 @@ const Playground: NextPage = () => {
                                 type='text'
                                 shape='circle'
                                 size='small'
-                                className={`relative flex items-center justify-center flex-shrink-0 transition-all ${
+                                className={`slate-skill-btn relative flex items-center justify-center flex-shrink-0 transition-all ${
                                   selectedSkill
-                                    ? 'bg-gradient-to-br from-[#a78bfa] to-[#7c3aed] text-white border border-transparent shadow-[0_2px_4px_rgba(139,92,246,0.3),inset_0_1px_0_rgba(255,255,255,0.3)] hover:-translate-y-[0.5px] hover:shadow-[0_4px_8px_rgba(139,92,246,0.4),inset_0_1px_0_rgba(255,255,255,0.3)]'
+                                    ? 'slate-skill-btn-active bg-gradient-to-br from-[#a78bfa] to-[#7c3aed] text-white border border-transparent shadow-[0_2px_4px_rgba(139,92,246,0.3),inset_0_1px_0_rgba(255,255,255,0.3)] hover:-translate-y-[0.5px] hover:shadow-[0_4px_8px_rgba(139,92,246,0.4),inset_0_1px_0_rgba(255,255,255,0.3)]'
                                     : 'text-gray-500 hover:text-violet-600 bg-gradient-to-b from-white to-gray-50 dark:from-[#2a2b2f] dark:to-[#1e1f24] dark:text-gray-300 border border-gray-200/80 dark:border-white/10 shadow-[0_1px_2px_rgba(0,0,0,0.05),inset_0_1px_0_rgba(255,255,255,1)] dark:shadow-[0_1px_2px_rgba(0,0,0,0.2),inset_0_1px_0_rgba(255,255,255,0.05)] hover:-translate-y-[0.5px] hover:shadow-[0_2px_4px_rgba(0,0,0,0.06),inset_0_1px_0_rgba(255,255,255,1)] dark:hover:border-white/20'
                                 }`}
                               >
@@ -5022,10 +5194,10 @@ const Playground: NextPage = () => {
                             disabled={!loading && !query.trim() && uploadedFiles.length === 0}
                             className={`dashboard-chat-send-button group/send relative overflow-hidden border-none shadow-lg transition-all duration-200 ${
                               loading
-                                ? 'bg-gradient-to-br from-[#ef4444] to-[#dc2626] hover:shadow-red-300/40 hover:shadow-xl hover:scale-105'
+                                ? 'slate-send-loading bg-gradient-to-br from-[#ef4444] to-[#dc2626] hover:shadow-red-300/40 hover:shadow-xl hover:scale-105'
                                 : query.trim() || uploadedFiles.length > 0
-                                  ? 'bg-gradient-to-br from-[#3b82f6] to-[#2563eb] hover:shadow-blue-300/40 hover:shadow-xl hover:scale-105'
-                                  : 'bg-gray-200 text-gray-400'
+                                  ? 'slate-send-ready bg-gradient-to-br from-[#3b82f6] to-[#2563eb] hover:shadow-blue-300/40 hover:shadow-xl hover:scale-105'
+                                  : 'slate-send-disabled bg-gray-200 text-gray-400'
                             }`}
                             style={
                               loading
@@ -5037,7 +5209,7 @@ const Playground: NextPage = () => {
                           >
                             {(loading || query.trim() || uploadedFiles.length > 0) && (
                               <span
-                                className='absolute inset-0 opacity-0 group-hover/send:opacity-100 transition-opacity duration-300 pointer-events-none'
+                                className='slate-send-gloss absolute inset-0 opacity-0 group-hover/send:opacity-100 transition-opacity duration-300 pointer-events-none'
                                 style={{
                                   background:
                                     'linear-gradient(105deg, transparent 40%, rgba(255,255,255,0.25) 45%, rgba(255,255,255,0.35) 50%, rgba(255,255,255,0.25) 55%, transparent 60%)',
@@ -5056,6 +5228,63 @@ const Playground: NextPage = () => {
                     </div>
                   </div>
                 </div>
+                {isWorkbenchStyle(interfaceStyle) && !conversationId && (
+                  <>
+                    <div className='slate-welcome-cards'>
+                      <button
+                        type='button'
+                        className='slate-welcome-card'
+                        onClick={() => setQuery('帮我查询近期的核心业务指标趋势，并按维度对比变化')}
+                      >
+                        <div className='slate-welcome-card-head'>
+                          <span className='slate-welcome-card-icon'>
+                            <BarChartOutlined />
+                          </span>
+                          <span className='slate-welcome-card-title'>业务问数查询</span>
+                        </div>
+                        <span className='slate-welcome-card-desc'>按指标与口径查询明细、趋势及多维对比</span>
+                      </button>
+
+                      <button
+                        type='button'
+                        className='slate-welcome-card'
+                        onClick={() => setQuery('综合当前可用业务数据，帮我生成一份结构化的深度分析报告')}
+                      >
+                        <div className='slate-welcome-card-head'>
+                          <span className='slate-welcome-card-icon'>
+                            <FileTextOutlined />
+                          </span>
+                          <span className='slate-welcome-card-title'>生成分析报告</span>
+                        </div>
+                        <span className='slate-welcome-card-desc'>结合多源数据自动提炼结论、图表与建议</span>
+                      </button>
+
+                      <button
+                        type='button'
+                        className='slate-welcome-card'
+                        onClick={() => setQuery('分析我上传的表格数据，输出关键统计指标与可视化图表')}
+                      >
+                        <div className='slate-welcome-card-head'>
+                          <span className='slate-welcome-card-icon'>
+                            <FileExcelOutlined />
+                          </span>
+                          <span className='slate-welcome-card-title'>表格数据洞察</span>
+                        </div>
+                        <span className='slate-welcome-card-desc'>点击左下角 + 上传 Excel / CSV 快速分析</span>
+                      </button>
+
+                      <button type='button' className='slate-welcome-card' onClick={() => setIsSkillPanelOpen(true)}>
+                        <div className='slate-welcome-card-head'>
+                          <span className='slate-welcome-card-icon'>
+                            <ThunderboltOutlined />
+                          </span>
+                          <span className='slate-welcome-card-title'>调用专项技能</span>
+                        </div>
+                        <span className='slate-welcome-card-desc'>打开技能面板，一键启用内置分析工作流</span>
+                      </button>
+                    </div>
+                  </>
+                )}
                 <div className='terminal-only terminal-window-status'>
                   <span>{loading ? '[ 执行中 ]' : '[ 等待输入 ]'}</span>
                   <span>UTF-8 / 自然语言</span>

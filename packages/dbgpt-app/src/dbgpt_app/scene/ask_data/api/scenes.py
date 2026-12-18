@@ -1754,11 +1754,15 @@ def enable_scene(
 def delete_scene(
     scene_id: str,
     service: SceneLifecycleService = Depends(get_scene_service),
+    publish_service: ScenePublishService = Depends(get_publish_service),
     principal: AskDataPrincipal = Depends(get_principal),
 ):
     _require_admin(principal)
     try:
         scene = service.delete(scene_id)
+        deactivate = getattr(publish_service.snapshot_service, "deactivate_scene", None)
+        if deactivate is not None:
+            deactivate(scene_id)
     except SceneRepositoryError as exc:
         raise _error(exc) from exc
     return {

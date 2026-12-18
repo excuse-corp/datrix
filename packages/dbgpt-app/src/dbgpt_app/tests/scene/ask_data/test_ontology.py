@@ -1879,3 +1879,652 @@ def _global_synthesis() -> dict:
         "clarification_rules": ["当合同金额缺少时间口径时，先确认统计期间。"],
         "unresolved_questions": [],
     }
+
+
+def test_merge_graphs_enriches_markdown_scene_placeholder_with_scene_name():
+    from dbgpt_app.scene.ask_data.ontology.fragments import merge_graphs
+
+    markdown = (
+        DEFAULT_ONTOLOGY_MARKDOWN
+        + """
+## 业务实体
+
+| ID | 名称 | 别名 | 定义 |
+| --- | --- | --- | --- |
+| ent_award | 科研获奖 |  | 科研成果获奖记录 |
+
+## 指标
+
+| ID | 名称 | 所属实体 | 单位 | 计算公式 | 来源场景 |
+| --- | --- | --- | --- | --- | --- |
+| award_count | 获奖项数 | ent_award | 项 |  | scene_award_01 |
+
+## 场景绑定
+
+| 场景 | Ontology 对象 | 场景语义键 |
+| --- | --- | --- |
+| scene_award_01 | award_count | award.count |
+"""
+    )
+    compiled = OntologyMarkdownParser().compile(markdown).graph
+    stub = next(n for n in compiled.nodes if n.id == "scene_award_01")
+    assert stub.name == "scene_award_01"
+
+    snap = Snapshot(
+        snapshot_id="snap_award_v1",
+        scene_id="scene_award_01",
+        revision_id="1",
+        status=SnapshotStatus.ACTIVE,
+        content_hash="sha256:award",
+        source_hashes=SnapshotSourceHashes(
+            semantic_hash="sha256:award_sem",
+            schema_hash="sha256:award_schema",
+            knowledge_hash="sha256:award_kb",
+        ),
+        routing_projection={
+            "name": "科研获奖情况",
+            "description": "全校科研成果获奖台账",
+            "keywords": ["科研获奖", "奖项"],
+        },
+        runtime_config={"documents": {"semantic_md": ""}},
+    )
+    merged = merge_graphs(compiled, build_scene_fragment(snap))
+    scene_node = next(n for n in merged.nodes if n.id == "scene_award_01")
+    assert scene_node.name == "科研获奖情况"
+    assert scene_node.description == "全校科研成果获奖台账"
+    assert "科研获奖" in scene_node.aliases
+
+
+@pytest.mark.asyncio
+async def test_llm_generator_backfills_stage1_evidence_and_uses_scene_extraction_cache():
+    repo = InMemoryOntologyRepository()
+    calls: list[str] = []
+
+    async def generate(prompt: str) -> str:
+        calls.append(prompt)
+        if "输入场景：" in prompt:
+            return json.dumps(_scene_extraction(), ensure_ascii=False)
+        # Stage 2 omits verbose evidence/section on entity and metric, using only Stage-1 refs!
+        payload = _global_synthesis()
+        payload["entities"][0]["evidence"] = []
+        payload["entities"][0]["source_entity_refs"] = [
+            {"scene_id": "contract_analysis", "local_id": "contract"}
+        ]
+        payload["metrics"][0]["evidence"] = []
+        payload["metrics"][0]["source_metric_refs"] = [
+            {"scene_id": "contract_analysis", "metric_id": "contract_amount"}
+        ]
+        return json.dumps(payload, ensure_ascii=False)
+
+    gen = OntologyLLMGenerator(generate)
+    src = _llm_source()
+
+    first = await gen.generate(
+        [src],
+        revision=1,
+        cache_get=repo.get_scene_extraction,
+        cache_set=repo.save_scene_extraction,
+    )
+    assert first.extracted_scene_count == 1
+    assert first.cached_scene_count == 0
+    assert len(calls) == 2
+    assert "合同金额" in first.markdown
+    assert "## 指标来源追溯" in first.markdown
+
+    # Second run with identical semantic_md_hash must hit cache and skip Stage 1 LLM!
+    second = await gen.generate(
+        [src],
+        revision=2,
+        cache_get=repo.get_scene_extraction,
+        cache_set=repo.save_scene_extraction,
+    )
+    assert second.cached_scene_count == 1
+    assert second.extracted_scene_count == 0
+    assert len(calls) == 3  # Only Stage 2 ran!
+
+    # Changing semantic_md_hash invalidates cache and triggers fresh Stage 1 extraction.
+    updated_src = src.model_copy(update={"semantic_md_hash": "sha256:new_hash_v2"})
+    third = await gen.generate(
+        [updated_src],
+        revision=3,
+        cache_get=repo.get_scene_extraction,
+        cache_set=repo.save_scene_extraction,
+    )
+    assert third.extracted_scene_count == 1
+    assert third.cached_scene_count == 0
+    assert len(calls) == 5
+
+
+@pytest.mark.asyncio
+async def test_incremental_generation_preserves_unchanged_scene_and_inherits_reviews():
+    repo = InMemoryOntologyRepository()
+    scene_a_md = """---
+schema_version: "1"
+scene_id: contract_analysis
+name: 合同分析
+description: 合同金额和付款分析
+data_source: dataman_data
+view: sync.contracts
+metrics:
+  - key: contract_amount
+    name: 合同金额
+    field: amount
+    aggregation: sum
+---
+<!-- dataman:document=data-dictionary -->
+| 字段 | 名称 | 类型 |
+| --- | --- | --- |
+| amount | 合同金额 | decimal |
+
+<!-- dataman:document=business-semantics -->
+# 业务语义说明
+
+一行表示一份合同。
+合同金额指合同签约金额。
+"""
+    scene_b_md = """---
+schema_version: "1"
+scene_id: research_awards
+name: 科研获奖情况
+description: 科研获奖统计
+data_source: dataman_data
+view: sync.research_awards
+metrics:
+  - key: award_count
+    name: 获奖项数
+    field: award_record_id
+    aggregation: count_distinct
+---
+<!-- dataman:document=data-dictionary -->
+| 字段 | 名称 |
+| --- | --- |
+| award_record_id | 获奖记录ID |
+
+<!-- dataman:document=business-semantics -->
+按 award_record_id 统计获奖项数。
+"""
+
+    snap_a = Snapshot(
+        snapshot_id="snap_a_v1",
+        scene_id="contract_analysis",
+        revision_id="1",
+        status=SnapshotStatus.ACTIVE,
+        content_hash="sha256:snap_a",
+        source_hashes=SnapshotSourceHashes(
+            semantic_hash="sha256:sem_a",
+            schema_hash="sha256:sch_a",
+            knowledge_hash="sha256:kb_a",
+        ),
+        routing_projection={"name": "合同分析场景"},
+        runtime_config={"documents": {"semantic_md": scene_a_md}},
+    )
+    snap_b = Snapshot(
+        snapshot_id="snap_b_v1",
+        scene_id="research_awards",
+        revision_id="1",
+        status=SnapshotStatus.ACTIVE,
+        content_hash="sha256:snap_b",
+        source_hashes=SnapshotSourceHashes(
+            semantic_hash="sha256:sem_b",
+            schema_hash="sha256:sch_b",
+            knowledge_hash="sha256:kb_b",
+        ),
+        routing_projection={"name": "科研获奖情况"},
+        runtime_config={"documents": {"semantic_md": scene_b_md}},
+    )
+
+    extracted_scene_ids: list[str] = []
+
+    async def generate(prompt: str) -> str:
+        if "输入场景：" in prompt:
+            if '"scene_id": "contract_analysis"' in prompt:
+                extracted_scene_ids.append("contract_analysis")
+                return json.dumps(_scene_extraction(), ensure_ascii=False)
+            extracted_scene_ids.append("research_awards")
+            return json.dumps(
+                {
+                    "scene_id": "research_awards",
+                    "domain_id": None,
+                    "scene_name": "科研获奖情况",
+                    "entities": [
+                        {
+                            "local_id": "ent_award",
+                            "name": "科研获奖",
+                            "aliases": ["成果获奖"],
+                            "definition": "科研成果获奖记录",
+                            "business_role": "科研获奖分析主对象",
+                            "entity_type": "core_business_object",
+                            "bound_fields": ["award_record_id"],
+                            "evidence": [
+                                {
+                                    "scene_id": "research_awards",
+                                    "quote": "按 award_record_id 统计获奖项数。",
+                                    "section": "业务语义说明",
+                                }
+                            ],
+                        }
+                    ],
+                    "metrics": [
+                        {
+                            "local_id": "m_award_count",
+                            "name": "获奖项数",
+                            "aliases": [],
+                            "unit": "项",
+                            "aggregation": "count_distinct",
+                            "grain": ["获奖记录"],
+                            "time_basis": None,
+                            "formula": None,
+                            "owner_entity_local_id": "ent_award",
+                            "semantic_key": "award_count",
+                            "analysis_meaning": "衡量科研获奖总量",
+                            "interpretation": "按记录ID去重计数",
+                            "positive_direction": "higher_better",
+                            "common_anomalies": [],
+                            "recommended_dimensions": [],
+                            "evidence": [
+                                {
+                                    "scene_id": "research_awards",
+                                    "quote": "按 award_record_id 统计获奖项数。",
+                                    "section": "业务语义说明",
+                                }
+                            ],
+                        }
+                    ],
+                    "relations": [],
+                    "analysis_capabilities": [],
+                    "join_key_candidates": [],
+                    "clarification_rules": [],
+                    "quality_warnings": [],
+                },
+                ensure_ascii=False,
+            )
+        if "增量整合" in prompt:
+            # Incremental delta returns ONLY the new scene objects!
+            return json.dumps(
+                {
+                    "entities": [
+                        {
+                            "id": "ent_award",
+                            "name": "科研获奖",
+                            "aliases": ["成果获奖"],
+                            "definition": "科研成果获奖记录",
+                            "business_analysis_role": "科研获奖分析主对象",
+                            "source_scenes": ["research_awards"],
+                            "source_entity_refs": [
+                                {"scene_id": "research_awards", "local_id": "ent_award"}
+                            ],
+                            "evidence": [],
+                        }
+                    ],
+                    "relations": [],
+                    "metrics": [
+                        {
+                            "id": "m_award_count",
+                            "name": "获奖项数",
+                            "aliases": [],
+                            "entity_id": "ent_award",
+                            "unit": "项",
+                            "aggregation": "count_distinct",
+                            "grain": ["获奖记录"],
+                            "analysis_meaning": "衡量科研获奖总量",
+                            "interpretation": "按记录ID去重计数",
+                            "positive_direction": "higher_better",
+                            "source_scenes": ["research_awards"],
+                            "source_metric_refs": [
+                                {
+                                    "scene_id": "research_awards",
+                                    "metric_id": "m_award_count",
+                                }
+                            ],
+                            "scene_bindings": [],
+                            "evidence": [],
+                        }
+                    ],
+                    "metric_relations": [],
+                    "analysis_dimensions": [],
+                    "cross_scene_analysis_paths": [],
+                    "result_analysis_rules": [],
+                    "clarification_rules": ["统计获奖项数需按 award_record_id 去重。"],
+                    "unresolved_questions": [],
+                },
+                ensure_ascii=False,
+            )
+        return json.dumps(_global_synthesis(), ensure_ascii=False)
+
+    service = OntologyLifecycleService(
+        repo, llm_generator=OntologyLLMGenerator(generate), generation_mode="llm"
+    )
+    # 1. Bootstrap with scene A and publish v1 with confirmed review
+    first = await service.generate_from_active_scenes_async(
+        scene_snapshots=[{"snapshot": snap_a, "semantic_md": scene_a_md}],
+        user_id="admin",
+        apply=True,
+        strategy="full",
+    )
+    rev1 = first["revision"].revision
+    _approve_revision_for_test(
+        service, rev1, scene_snapshots=[{"snapshot": snap_a, "semantic_md": scene_a_md}]
+    )
+    snap_v1 = service.build_snapshot(
+        rev1, scene_snapshots=[{"snapshot": snap_a, "semantic_md": scene_a_md}]
+    )
+    service.activate(snap_v1.snapshot_id)
+
+    # 2. Now add scene B and run incremental update!
+    extracted_scene_ids.clear()
+    second = await service.generate_from_active_scenes_async(
+        scene_snapshots=[
+            {"snapshot": snap_a, "semantic_md": scene_a_md},
+            {"snapshot": snap_b, "semantic_md": scene_b_md},
+        ],
+        user_id="admin",
+        apply=True,
+        strategy="incremental",
+    )
+    assert extracted_scene_ids == ["research_awards"]  # Unchanged scene A NOT re-extracted!
+    gen_summary = second["generation"]
+    assert gen_summary["strategy"] == "incremental"
+    assert gen_summary["cached_scene_count"] == 1
+    assert gen_summary["extracted_scene_count"] == 1
+    assert gen_summary["inherited_review_count"] >= 1
+
+    rev2 = second["revision"]
+    assert "contract_amount" in rev2.ontology_md  # Existing metric preserved!
+    assert "m_award_count" in rev2.ontology_md  # New metric added!
+
+    # Existing confirmed metric from scene A stays confirmed in rev2; only new scene B items are pending!
+    state = service.review_state(
+        rev2.revision,
+        user_id="admin",
+        scene_snapshots=[
+            {"snapshot": snap_a, "semantic_md": scene_a_md},
+            {"snapshot": snap_b, "semantic_md": scene_b_md},
+        ],
+    )
+    status_by_id = {
+        (item["target_type"], item["target_id"]): item["status"]
+        for item in state["items"]
+    }
+    assert status_by_id[("node", "contract_amount")] == "confirmed"
+    assert status_by_id[("node", "m_award_count")] == "candidate"
+
+
+def test_validation_accepts_metrics_declared_in_business_semantics_table():
+    service = OntologyLifecycleService(InMemoryOntologyRepository())
+    draft = service.draft(user_id="admin")
+    scene_md = """---
+schema_version: "1"
+scene_id: research_awards
+name: 科研获奖情况
+domain_id: research
+data_source: dataman_data
+view: reporting.vw_research_awards
+---
+<!-- dataman:document=data-dictionary -->
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| award_record_id | varchar | 获奖记录 ID |
+| raw_bonus | decimal | 奖金金额 |
+
+<!-- dataman:document=business-semantics -->
+### 3.1 指标定义总表
+
+| 指标语义键（`semantic_key`） | 业务名称 | 计算口径与公式 | 聚合方式 |
+| --- | --- | --- | --- |
+| `research.award_count` | 科研获奖总项数 | `COUNT(DISTINCT award_record_id)` | `count_distinct` |
+
+## 4. 对比类指标与算法规范
+
+| 对比指标语义键 | 业务名称 | 计算公式 |
+| --- | --- | --- |
+| `research.award_count_yoy_rate` | 获奖项数年度同比（YoY） | `(当年 - 上年) / NULLIF(上年, 0)` |
+"""
+    snap = Snapshot(
+        snapshot_id="snap_research_v1",
+        scene_id="research_awards",
+        revision_id="1",
+        status=SnapshotStatus.ACTIVE,
+        content_hash="sha256:res",
+        source_hashes=SnapshotSourceHashes(
+            semantic_hash="sha256:res_sem",
+            schema_hash="sha256:res_sch",
+            knowledge_hash="sha256:res_kb",
+        ),
+        routing_projection={"name": "科研获奖情况"},
+        runtime_config={"documents": {"semantic_md": scene_md}},
+    )
+    saved = service.save_draft(
+        markdown=(
+            DEFAULT_ONTOLOGY_MARKDOWN
+            + """
+## 业务实体
+
+| ID | 领域 | 名称 | 别名 | 定义 |
+| --- | --- | --- | --- | --- |
+| research.ent_award | research | 科研获奖 |  | 科研获奖记录 |
+
+## 指标
+
+| ID | 名称 | 领域 | 所属实体 | 单位 | 来源场景 |
+| --- | --- | --- | --- | --- | --- |
+| research.m_award_count | 科研获奖总项数 | research | research.ent_award | 项 | research_awards |
+| research.m_award_yoy | 获奖项数年度同比（YoY） | research | research.ent_award | % | research_awards |
+
+## 指标来源追溯
+
+| 全局指标 | 场景 | 场景级指标 | 语义键 | 语义文档区段 | 证据 |
+| --- | --- | --- | --- | --- | --- |
+| research.m_award_count | research_awards | m_award_count | research.award_count | 3.1 指标定义总表 | research.award_count / 科研获奖总项数 |
+| research.m_award_yoy | research_awards | m_award_yoy | research.award_count_yoy_rate | 4. 对比类指标 | research.award_count_yoy_rate |
+
+## 场景绑定
+
+| 场景 | Ontology 对象 | 场景语义键 |
+| --- | --- | --- |
+| research_awards | research.m_award_count | research.award_count |
+| research_awards | research.m_award_yoy | research.award_count_yoy_rate |
+"""
+        ),
+        user_id="admin",
+        expected_revision=draft.revision,
+    )
+    valid_res = service.validate(
+        saved.revision, [{"snapshot": snap, "semantic_md": scene_md}]
+    )
+    assert valid_res["valid"], valid_res["issues"]
+
+    # Dictionary-only column (raw_bonus) must STILL be rejected as a metric!
+    row_line = "| research.m_award_yoy | 获奖项数年度同比（YoY） | research | research.ent_award | % | research_awards |"
+    bad_row = "| research.m_raw_bonus | 奖金金额 | research | research.ent_award | 元 | research_awards |"
+    bad_md = saved.ontology_md.replace(row_line, row_line + chr(10) + bad_row)
+    bad = service.save_draft(
+        markdown=bad_md, user_id="admin", expected_revision=saved.revision
+    )
+    bad_res = service.validate(
+        bad.revision, [{"snapshot": snap, "semantic_md": scene_md}]
+    )
+    assert not bad_res["valid"]
+    assert any(
+        issue["code"] == "ONTOLOGY_METRIC_SOURCE_INVALID"
+        and issue["path"] == "research.m_raw_bonus"
+        for issue in bad_res["issues"]
+    )
+
+
+def test_analysis_path_confirmation_supports_not_comparable_aggregate_and_multi_scene():
+    service = OntologyLifecycleService(InMemoryOntologyRepository())
+    draft = service.draft(user_id="admin")
+    saved = service.save_draft(
+        markdown=(
+            DEFAULT_ONTOLOGY_MARKDOWN
+            + """
+## 跨场景分析路径
+
+| ID | 状态 | 关系类型 | 分析主题 | 涉及场景 | 关联实体 | 关联键 | 映射依据 | 左侧时间依据 | 右侧时间依据 | 时间对齐条件 | 粒度对齐条件 | 推荐分析方式 | 允许分析 | 禁止推断 | 注意事项 | 证据 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| path_sig_compare | candidate | related_but_not_equivalent | 署名口径跨场景比较 | scene_book、scene_social | ent_book、ent_social |  | 两个场景均定义 school_signature | published_at | submitted_at | 同一时间窗口 | 按场景聚合，不做记录级关联 | 分场景比较署名率 | 分场景署名率趋势 | 不得混合分子分母 | 仅同口径聚合比较 | scene_book: school_signature 口径说明 |
+| path_not_joinable | candidate | not_comparable | 项目来源与科研项目不可关联边界 | scene_social、scene_project | ent_social、ent_project |  |  | submitted_at | approval_time | 不直接关联 | 社会服务记录级、科研项目级 | 仅展示高频文本 | 展示 project_source 高频文本 | 不得将 project_source 作为 join key | 自由文本 | scene_social: project_source 不是关联键 |
+| path_multi_scene | candidate | related_but_not_equivalent | 第一作者跨三类成果比较 | scene_book、scene_social、scene_paper | ent_book_author、ent_social_author、ent_paper_author | employee_no | 三场景均定义 author_order=1 | book.published_at / social.submitted_at | paper.publish_time | 按统一窗口分别过滤 | 人员级分别计数不累加 | 按职工号对比三类第一作者产出 | 分场景第一作者结构对比 | 不得跨场景直接累加 | 仅覆盖 employee_no 非空记录 | scene_book: author_order=1 表示第一作者 |
+| path_same_subject_no_key | candidate | same_subject | 缺少关联键的同主体桥接 | scene_book、scene_paper | ent_book_author、ent_paper_author |  | 候选人员映射 | published_at | publish_time | 同一时间窗口 | 人员级聚合 | 对比人员产出 | 分场景列出贡献 | 不得按姓名匹配 | 缺关联键 | scene_book: 证据 |
+| path_not_comparable_no_forbid | candidate | not_comparable | 缺少禁止推断的边界 | scene_social、scene_project | ent_social、ent_project |  |  |  |  |  |  | 边界 |  |  |  | scene_social: 证据 |
+| path_single_scene | candidate | not_comparable | 仅单场景的无效边界 | scene_social | ent_social |  |  |  |  |  |  | 边界 |  | 禁止混用 |  | scene_social: 证据 |
+"""
+        ),
+        user_id="admin",
+        expected_revision=draft.revision,
+    )
+    state = service.review_state(saved.revision, user_id="admin")
+    by_id = {item["target_id"]: item for item in state["items"]}
+
+    for valid_id in ("path_sig_compare", "path_not_joinable", "path_multi_scene"):
+        res = service.review_object(
+            saved.revision,
+            target_type="node",
+            target_id=valid_id,
+            decision="confirmed",
+            comment="确认",
+            actor_id="admin",
+            expected_fingerprint=by_id[valid_id]["fingerprint"],
+        )
+        updated = next(
+            item for item in res["review_state"]["items"] if item["target_id"] == valid_id
+        )
+        assert updated["status"] == "confirmed"
+
+    for invalid_id, expected_missing in (
+        ("path_same_subject_no_key", "关联键"),
+        ("path_not_comparable_no_forbid", "禁止推断"),
+        ("path_single_scene", "至少两个不同的涉及场景"),
+    ):
+        with pytest.raises(ValueError) as exc_info:
+            service.review_object(
+                saved.revision,
+                target_type="node",
+                target_id=invalid_id,
+                decision="confirmed",
+                comment="确认",
+                actor_id="admin",
+                expected_fingerprint=by_id[invalid_id]["fingerprint"],
+            )
+        assert getattr(exc_info.value, "code", None) == "ONTOLOGY_REVIEW_EVIDENCE_INCOMPLETE"
+        assert expected_missing in str(exc_info.value)
+
+
+def test_confirmed_not_comparable_and_multi_scene_paths_recall_correctly():
+    md = """# 企业业务本体
+
+## 跨场景分析路径
+
+| ID | 状态 | 关系类型 | 分析主题 | 涉及场景 | 关联实体 | 关联键 | 映射依据 | 左侧时间依据 | 右侧时间依据 | 时间对齐条件 | 粒度对齐条件 | 推荐分析方式 | 允许分析 | 禁止推断 | 注意事项 | 证据 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| path_not_joinable | confirmed | not_comparable | 社会服务与科研项目不可关联边界 | scene_social、scene_project | ent_social、ent_project |  |  | submitted_at | approval_time | 不直接关联 | 各自记录级 | 各自独立展示 | 展示 project_source 文本 | 不得将 project_source 当作科研项目 ID | 自由文本 | scene_social: 原文证据 |
+| path_multi_scene | confirmed | related_but_not_equivalent | 第一作者跨成果对比 | scene_book、scene_social、scene_paper | ent_book、ent_social、ent_paper | employee_no | 三场景均定义 author_order | book.published_at / social.submitted_at | paper.publish_time | 同一时间窗口 | 人员级分别计数 | 按职工号对比 | 分场景第一作者贡献 | 不得跨场景相加 | 披露缺失率 | scene_book: 原文证据 |
+"""
+    compilation = OntologyMarkdownParser().compile(md)
+    assert compilation.valid, compilation.issues
+    snapshot = OntologySnapshot(
+        snapshot_id="onto_bridge_variants",
+        ontology_id="ontology",
+        revision=1,
+        status="active",
+        content_hash="sha256:bridge_variants",
+        graph_json=compilation.graph.model_dump(mode="json"),
+        prompt_projection_json=compilation.prompt_projection,
+    )
+
+    # 1. not_comparable boundary is recalled even when query profiles are absent/unaligned
+    proj_nc = relevant_ontology_projection(
+        snapshot,
+        "社会服务项目来源和科研项目对比",
+        scene_ids=["scene_social", "scene_project"],
+    )
+    assert [p["id"] for p in proj_nc["cross_scene_analysis_paths"]] == ["path_not_joinable"]
+    from dbgpt_app.scene.ask_data.ontology.context import render_main_agent_ontology_context
+
+    ctx_nc = render_main_agent_ontology_context(
+        snapshot,
+        "社会服务项目来源和科研项目对比",
+        scene_ids=["scene_social", "scene_project"],
+        stage="analyze",
+    )
+    assert "已确认跨场景不可直接关联边界" in ctx_nc
+    assert "不得将 project_source 当作科研项目 ID" in ctx_nc
+
+    # 2. multi-scene path is recalled when 2 of its 3 scenes are queried with aligned profiles
+    proj_multi = relevant_ontology_projection(
+        snapshot,
+        "第一作者著作与论文对比",
+        scene_ids=["scene_book", "scene_paper"],
+        result_columns=[
+            {"key": "book_cnt", "scene_id": "scene_book", "type": "metric"},
+            {"key": "paper_cnt", "scene_id": "scene_paper", "type": "metric"},
+        ],
+        result_profiles=[
+            {
+                "scene_id": "scene_book",
+                "grain": ["employee_no"],
+                "time_grain": "year",
+                "time_basis": "published_at",
+                "time_range": "2024",
+            },
+            {
+                "scene_id": "scene_paper",
+                "grain": ["employee_no"],
+                "time_grain": "year",
+                "time_basis": "publish_time",
+                "time_range": "2024",
+            },
+        ],
+    )
+    assert [p["id"] for p in proj_multi["cross_scene_analysis_paths"]] == ["path_multi_scene"]
+
+
+def test_renderer_only_emits_pairwise_join_edges_for_two_scene_joinable_paths():
+    from dbgpt_app.scene.ask_data.ontology.llm_renderer import _cross_scene_join_rows
+    from dbgpt_app.scene.ask_data.ontology.llm_schemas import (
+        CrossSceneAnalysisPath,
+        Evidence,
+        GlobalOntologySynthesis,
+    )
+
+    ev = [Evidence(scene_id="s1", quote="原文证据")]
+    synthesis = GlobalOntologySynthesis(
+        cross_scene_analysis_paths=[
+            CrossSceneAnalysisPath(
+                id="p_pairwise",
+                relation_type="same_subject",
+                topic="两场景人员桥接",
+                scenes=["s1", "s2"],
+                entities=["ent_a"],
+                join_keys=["employee_no"],
+                mapping_source="均以 employee_no 标识人员",
+                recommended_analysis="对比",
+                evidence=ev,
+            ),
+            CrossSceneAnalysisPath(
+                id="p_three_scenes",
+                relation_type="related_but_not_equivalent",
+                topic="三场景人员对比",
+                scenes=["s1", "s2", "s3"],
+                entities=["ent_a"],
+                join_keys=["employee_no"],
+                mapping_source="均以 employee_no 标识人员",
+                recommended_analysis="对比",
+                evidence=ev,
+            ),
+            CrossSceneAnalysisPath(
+                id="p_not_comparable",
+                relation_type="not_comparable",
+                topic="不可直接关联",
+                scenes=["s1", "s2"],
+                entities=["ent_a"],
+                join_keys=["text_col"],
+                mapping_source="文本描述",
+                recommended_analysis="不关联",
+                forbidden_inferences=["禁止直接关联"],
+                evidence=ev,
+            ),
+        ]
+    )
+    rows = _cross_scene_join_rows(synthesis)
+    assert [row[0] for row in rows] == ["p_pairwise_join"]

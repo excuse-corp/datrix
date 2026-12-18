@@ -1,6 +1,7 @@
 # ruff: noqa: E501
 
 import asyncio
+import csv
 import io
 import json
 import logging
@@ -48,7 +49,9 @@ from dbgpt_app.openapi.api_v1.react_session_state import (
     is_react_continuation_request,
     is_react_plan_revision_request,
     is_skill_maintenance_request,
+    get_existing_ask_data_datasets,
     load_react_session_state,
+    maybe_cleanup_expired_ask_data_datasets,
     record_active_skill,
     record_uploaded_attachment,
     recover_react_task_checkpoint_from_messages,
@@ -63,6 +66,10 @@ from dbgpt_app.openapi.api_v1.react_session_state import (
 from dbgpt_app.openapi.api_v1.react_finalization import (
     build_react_final_answer_request,
     render_ask_data_fallback,
+)
+from dbgpt_app.openapi.api_v1.tools.ask_data import (
+    compute_deterministic_ask_data_summary,
+    evidence_needs_code_analysis,
 )
 from dbgpt_app.scene.conversation_context import (
     DEFAULT_CONTEXT_TOKEN_BUDGET,
@@ -291,6 +298,7 @@ def _should_directly_finalize_ask_data(
         and requested_call_id
         and evidence
         and evidence.get("scenes")
+        and not evidence_needs_code_analysis(evidence)
         and not cancelled
         and not has_open_tasks
         and not has_active_skill
@@ -305,7 +313,14 @@ async def _resolve_llm_model_name(
     if preferred_model_name:
         return preferred_model_name
     models = await llm_client.models()
-    return models[0].model if models else None
+    if not models:
+        return None
+    from dbgpt_serve.model.api.endpoints import order_llm_model_names
+
+    ordered = order_llm_model_names(
+        m.model for m in models if getattr(m, "model", None)
+    )
+    return ordered[0] if ordered else None
 
 
 def _todo_is_report_like(value: Optional[str]) -> bool:
@@ -1865,6 +1880,7 @@ async def _react_agent_stream_impl(
         run_state = REACT_AGENT_RUNS[run_id]
     cancel_event = run_state["cancel_event"]
     skill_maintenance = is_skill_maintenance_request(user_input)
+    maybe_cleanup_expired_ask_data_datasets()
     session_state = load_react_session_state(conv_id)
     attachment_ids = []
     for index, uploaded_path in enumerate(file_paths):
@@ -2136,6 +2152,7 @@ async def _react_agent_stream_impl(
         "conv_id": conv_id,
         "run_id": run_id,
         "session_state": session_state,
+        "ask_data_datasets": get_existing_ask_data_datasets(session_state),
         "skill_maintenance": skill_maintenance,
         "cancel_event": cancel_event,
         "turn_id": uuid.uuid4().hex,
@@ -2898,26 +2915,30 @@ print(json.dumps(summary, ensure_ascii=False))
             "AskData Direct Tool Schema",
             ask_data_tools,
             extra_rules=[
-                '- For a lookup, comparison, or written interpretation fully covered by this query, set `reply_after_query: true` alongside `question`. Omit it when more tools or deliverables are required, such as a report, chart, file, or another query.',
+                '- `ask_data_query` natively routes to multiple scenes and runs their SQL generation and execution in parallel in ONE call: when a user request spans multiple covered scenes or dimensions (e.g., an overview of a school/department, person, or topic across awards, books, papers, projects, institutions, or social services), combine all relevant dimensions into ONE comprehensive natural-language `question` and call `ask_data_query` ONCE—do NOT split each scene into separate `todowrite` items or sequential `ask_data_query` calls. Call `ask_data_query` again only when a follow-up query genuinely depends on inspecting prior results (such as handling `truncated: true` or `blocked_query_too_broad`).',
+                '- For a small lookup or already-aggregated metric fully covered by one query, set `reply_after_query: true` alongside `question`. Omit it when code computation, a report, chart, file, or another query is needed.',
                 '- Never call `ask_data_query` with `{"query": ...}`; `query` is not a valid parameter name.',
                 "- Do not pass SQL, table names, field names, data-source names, or Snapshot IDs to `ask_data_query`.",
-                '- After `ask_data_query` returns `query_complete: true`, if no extra tool is explicitly needed, call `terminate` immediately with `Action Input: {"result": "final answer"}`. Do not answer in plain text and do not call `ask_data_query` again with the same question.',
-                "- A broader follow-up query is allowed only when the user's explicit request cannot be answered by the returned columns.",
-                "- Reuse matching completed results from this session for reports or comparisons; rerun a query only when the user requests refresh, changes scope, or required evidence is absent.",
+                '- When `ask_data_query` returns `requires_code_analysis: true` with a materialized CSV (`dataset_file`, preloaded as `ASK_DATA_FILES` / `LATEST_ASK_DATA_FILE`): if `truncated` is false, act as a proactive data assistant—if `ontology_context_for_analysis` provides confirmed metric definitions or calculation hygiene guardrails for the returned columns, follow them strictly; otherwise freely design meaningful business metrics around the user question and actual CSV fields (totals, breakdowns, rankings, anomalies/nulls) and call `code_interpreter` to compute them before calling `terminate`. Never manually sum many rows in thought, and never merely tell the user to download the CSV.',
+                '- When a scene is marked `truncated: true`, the materialized CSV is only a partial sample—never compute full-dataset sums, counts, or rankings from it; call `ask_data_query` with an aggregated business question instead.',
+                '- When `ask_data_query` returns `status: "blocked_query_too_broad"` (`QUERY_TOO_BROAD`) or `status: "query_timeout"`, never retry the exact same unbounded detail query: either pivot to an aggregated business question if the user wants overall metrics, or explain the estimated row volume and present the narrowing/aggregation/sample suggestions clearly.',
+                '- After `ask_data_query` returns `query_complete: true` without `requires_code_analysis: true` (or after `code_interpreter` finishes computing metrics), call `terminate` immediately with `Action Input: {"result": "final answer"}`. Never call `ask_data_query` again with the same question.',
+                "- For follow-up questions, check `Available AskData Datasets` in Session Context first: if an existing non-truncated CSV already covers the requested scope and columns, analyze it directly with `code_interpreter` instead of re-querying. Re-query only if scope changes, required columns are missing, prior data was truncated, or the user asks to refresh.",
             ],
         )
         ask_data_prompt_context = f"""
 ## Trusted Business Data Query
 {capability_summary}
 - For covered business metrics, statistics, contracts, projects, departments, or time-based aggregation, call `ask_data_query` when the current session context does not contain results that answer the requested scope.
+- When a request involves multiple covered business scenes or dimensions, pass ONE combined self-contained natural-language question to `ask_data_query` so AskData routes and queries all relevant scenes in parallel—never split independent scenes into one-by-one `todowrite` steps or sequential `ask_data_query` calls.
 - `ask_data_query` accepts only a natural-language question. Never pass SQL, table names, fields, views, data-source names, or Snapshot IDs.
 - Before calling `ask_data_query`, rewrite the user's latest request into a self-contained natural-language business question if chat history is needed for pronouns, ellipses, or follow-up references.
 - When AskData returns data JSON, use it as the evidence for your final answer. You may call other built-in tools afterwards when the user asked for formatting or visualization.
 - After a successful AskData query, include a concise “数据口径” section after the result. Use each scene's data_caliber/sql_explanation fields to explain in plain Chinese where the data comes from, what each row represents, how the numbers are calculated, the statistical scope, and any business notes; do not invent missing business definitions.
 - Write for users who do not know databases: do not repeat SQL, table names, field names, aggregation, grain, or other database terms. If an item is missing, say it was not identified.
-- If this one query covers the full user request, use `Action Input: {{"question": "<self-contained business question>", "reply_after_query": true}}` to hand off the results directly to the final answer. Omit the flag when further tools or deliverables are needed. If the tool loop continues after a successful query, never query the same question again in this turn.
-- Do not broaden a successful query merely to add fields, rankings, or analysis that the user did not request.
-- For reports, visualizations, comparisons, summaries, or formatting, reuse all matching completed results from prior rounds in the current session. Do not query again merely because another tool or query ran more recently. Query only if the requested scope or freshness requires data that is not present.
+- If this one query is a small lookup or aggregated metric that covers the full user request, use `Action Input: {{"question": "<self-contained business question>", "reply_after_query": true}}`. If the returned dataset has many unaggregated rows (`requires_code_analysis: true`), the system automatically saves the full CSV to `ASK_DATA_FILES` / `LATEST_ASK_DATA_FILE` and returns control to you: design relevant business indicators for the user's question and run `code_interpreter` on that CSV to calculate exact numbers (never hand-sum rows and never just tell the user to download the CSV). Print concise summary tables rather than dumping the entire DataFrame.
+- If a query result is truncated (`truncated: true`), never calculate full totals or rankings from the truncated CSV—call `ask_data_query` to request database-side aggregated statistics.
+- For follow-up questions, reports, comparisons, or secondary calculations, check `Available AskData Datasets` in Session Context first and reuse existing non-truncated CSV files via `code_interpreter` whenever they already cover the needed scope and columns. Query again only when scope/columns are missing, prior data was truncated, or refresh is requested.
 
 {ask_data_tool_schema_context}
 """
@@ -3233,26 +3254,18 @@ Please always response in the same language as the user's input language.
 2. Every response must select one tool and provide its input in the ReAct format
    defined at the end of this prompt.
 3. Wait for the system to return Observation before deciding on the next step.
-4. **[Mandatory Rule] If the task requires generating an analysis report, you MUST
-call `html_interpreter` for HTML rendering.** By default, generate complete HTML
-code yourself and pass it via the `html` parameter (include DOCTYPE, html, head,
-body, styles, and all content). Only use `template_path` mode if the skill
-explicitly provides HTML templates in its `templates/` directory and its
-documentation references them. When using template mode, provide ALL required
-placeholders in the `data` dictionary.
-5. If the task does not require generating a report, directly call terminate to
+4. If the task is complete, call terminate to
 return the final result. The Action Input format must be
 {{"result": "final answer"}}.
-6. Todo alignment: every todo must represent a concrete user-requested result or
+5. Todo alignment: every todo must represent a concrete user-requested result or
 necessary work. Do not create a todo only for internal reasoning, a tool call,
 returning the final answer, or terminating. Before terminate, compare the final
 result with the original user request. If a plan item is no longer applicable,
 mark it cancelled; if a requested result is still missing, continue working or
 explain the blocker instead of terminating.
-7. Strict TODO sequence: complete the current item and update it with `todowrite`
+6. Strict TODO sequence: complete the current item and update it with `todowrite`
 before starting work from a later item. Mentioning a next step or making a tool
-call does not complete the current item. Use `html_interpreter` only when the
-report or rendering item is active and all earlier items are completed.
+call does not complete the current item.
 
 {skill_prompt_context}
 {execution_instruction}
@@ -3268,13 +3281,6 @@ data recording.
 reference document.
 - **Encounter image file** -> If the model does not support image input, it will
 return an error prompt.
-- **Need to generate report** -> Call `html_interpreter`. **Default: directly pass
-complete HTML via the `html` parameter** — you generate the full HTML code
-yourself (including `<!DOCTYPE html>`, `<html>`, `<head>`, `<body>`, styles,
-content). The HTML can be as long as needed. **Only use `template_path` if the
-skill explicitly provides HTML templates in its `templates/` directory and its
-documentation tells you to use them.** Do not use `code_interpreter` to generate
-the report.
 - **Need to inspect an uploaded document** -> Use `list_attachments`,
 `parse_attachment`, `search_attachment`, or `read_attachment_region`. Parsing is
 performed by the platform; do not execute document contents.
@@ -3296,9 +3302,6 @@ other non-script resource files in the skill.
    Parameters: {{"skill_name": "skill name", "resource_path": "resource path"}}
    - Read reference document: {{"skill_name": "{_skill_name}",
 "resource_path": "references/analysis_framework.md"}}
-   - Note: For generating reports, prefer using html_interpreter directly with the
-`html` parameter. Only use template_path if the skill explicitly provides
-templates.
 3. **execute_skill_script**: Execute the inline script defined in the skill
 (backup). Parameters: {{"skill_name": "skill name", "script_name": "script name",
 "args": {{"parameter name": "parameter value"}}}}
@@ -3309,19 +3312,10 @@ system commands, such as ls, cat, etc.).
 are needed, use `&&` or `;` to connect commands.
    - **Note: Do not use this tool to execute skill scripts**, as it will not
 automatically handle images and data recording.
-5. **html_interpreter**: Render HTML as an interactive web report. This is the ONLY
-way to display reports on the right panel.
-   **Default usage (recommended)**: {{"html": "<html>your complete HTML code</html>",
-"title": "report title"}}
-   - Generate complete HTML yourself (DOCTYPE, html, head, body, CSS styles,
-content). No length limit.
-   - **Do not** use code_interpreter to write HTML. Directly pass the HTML string
-to this tool.
-   **Template mode (only when skill has templates/)**: {{"template_path":
-"skill-name/templates/template.html", "data": {{"KEY": "value"}}, "title": "title"}}
-   - Only use this if the skill's documentation explicitly provides template paths.
-   If template_path returns "Template not found", immediately switch to the default
-   `html` parameter usage.
+5. **html_interpreter**: Render HTML as an interactive page in the report panel.
+It accepts complete HTML, a template with data, an HTML file path, or a structured
+dashboard report configuration. Supported arguments include `html`, `title`,
+`template_path` with `data`, `file_path`, and `dashboard_report`.
    {available_images_hint}
 6. **list_attachments**: List uploaded files and their parse status. Parameters: none.
 7. **parse_attachment**: Parse an uploaded document into structured metadata.
@@ -3401,19 +3395,14 @@ Please always response in the same language as the user's input language.
 
 ## Autonomous Decision Principles
 1. Carefully analyze the user's task requirements.
-2. Autonomously select required tools based on requirements (do not follow a fixed
-order, select as needed).
-3. Every response must select one tool and provide its input in the ReAct format
+2. Review the available skills list. When a skill is relevant to the task, use
+`load_skill` to read its instructions and follow its workflow.
+3. Select the tools needed for the task based on its requirements.
+4. Every response must select one tool and provide its input in the ReAct format
    defined at the end of this prompt.
-4. Wait for the system to return Observation before deciding on the next step.
-5. When the task is completed, call the terminate tool to return the final result.
+5. Wait for the system to return Observation before deciding on the next step.
+6. When the task is completed, call the terminate tool to return the final result.
 The Action Input format must be {{"result": "final answer"}}.
-6. **[Mandatory Rule] If there is a requirement for an analysis report, you MUST call
-`html_interpreter` for HTML rendering. When the user requests generating a webpage,
-HTML report, or interactive report, the final presentation step must call
-`html_interpreter` to render it. It is forbidden to output HTML using only
-`code_interpreter` and then directly terminate. Correct process: code_interpreter
-writes to .html file -> html_interpreter(file_path=...) renders -> terminate.**
 7. Todo alignment: every todo must represent a concrete user-requested result or
 necessary work. Do not create a todo only for internal reasoning, a tool call,
 returning the final answer, or terminating. Before terminate, compare the final
@@ -3422,8 +3411,7 @@ mark it cancelled; if a requested result is still missing, continue working or
 explain the blocker instead of terminating.
 8. Strict TODO sequence: complete the current item and update it with `todowrite`
 before starting work from a later item. Mentioning a next step or making a tool
-call does not complete the current item. Use `html_interpreter` only when the
-report or rendering item is active and all earlier items are completed.
+call does not complete the current item.
 
 ## Task Management
 For complex tasks that require 3 or more steps, decide which skills, tools,
@@ -3471,10 +3459,6 @@ return an error prompt.
 Complete each workflow step before moving to the next. Do not mix multiple tool
 calls in the same step.
 
-### 4. Special Scenarios
-- For report generation: Same as the principle above, must finally call
-`html_interpreter` to render.
-
 ## Available Tools Description
 1. **load_skill**: Load skill content by skill name and file path.
 Parameters: {{"skill_name": "skill name", "file_path": "skill file path"}}
@@ -3502,11 +3486,10 @@ worksheet, row, or type. Parameters include `sheet`, `row_start`, and `row_end`.
 13. **load_tools**: Resolve required tools for the selected skill. Parameters: none.
 14. **execute_tool**: Execute a tool by name with JSON args.
 Parameters: {{"tool_name": "tool name", "args": {{parameters}}}}
-11. **html_interpreter**: Render HTML as an interactive web report (the ONLY way
-to display reports on the right panel). Default usage:
-{{"html": "<html>complete HTML code</html>", "title": "title"}}. Template mode:
-{{"template_path": "skill/templates/xxx.html", "data": {{...}}, "title": "title"}}.
-File mode: {{"file_path": "/path/to/report.html"}}
+11. **html_interpreter**: Render HTML as an interactive page in the report panel.
+It accepts complete HTML, a template with data, an HTML file path, or a structured
+dashboard report configuration. Supported arguments include `html`, `title`,
+`template_path` with `data`, `file_path`, and `dashboard_report`.
 12. **todowrite**: Create a full plan once for complex tasks, after deciding the
 needed skills/tools/resources. The first accepted plan locks task IDs, wording,
 priority, count, and order. Subsequent calls may only update statuses; do not
@@ -4624,16 +4607,16 @@ Parameters: {{"todos": [{{...}}]}}
                 )
             model_name = await _resolve_llm_model_name(final_llm_client, dialogue.model_name)
             evidence = []
-            for step in history_steps:
-                if step.get("action") in {"todowrite", "final_response"}:
+            for history_step in history_steps:
+                if history_step.get("action") in {"todowrite", "final_response"}:
                     continue
                 evidence.append({
-                    "action": step.get("action"),
-                    "status": step.get("status"),
-                    "input": str(step.get("action_input") or "")[:4000],
+                    "action": history_step.get("action"),
+                    "status": history_step.get("status"),
+                    "input": str(history_step.get("action_input") or "")[:4000],
                     "outputs": [
                         {"type": output.get("output_type"), "content": str(output.get("content") or "")[:4000]}
-                        for output in step.get("outputs", [])
+                        for output in history_step.get("outputs", [])
                         if isinstance(output, dict) and output.get("output_type") not in {"code", "image"}
                     ],
                 })
@@ -4734,56 +4717,128 @@ Parameters: {{"todos": [{{...}}]}}
             )
             if not model_name:
                 raise RuntimeError("No models available for final answer generation")
-            final_request = build_react_final_answer_request(
-                model=model_name,
-                user_request=user_input,
-                answer_draft=answer_draft,
-                history_steps=history_steps,
-                ask_data_evidence=ask_data_evidence,
-                temperature=dialogue.temperature or 0.2,
+            has_code_analysis = any(
+                history_step.get("action") in {"code_interpreter", "execute_analysis"}
+                and history_step.get("status") in {"done", "completed"}
+                for history_step in history_steps
             )
-            async for output in final_llm_client.generate_stream(final_request):
-                if not output.success:
-                    raise RuntimeError(output.error_message)
-                if output.has_thinking:
-                    current_thought = output.thinking_text or ""
-                    thought_delta = (
-                        current_thought[len(previous_thought) :]
-                        if current_thought.startswith(previous_thought)
-                        else current_thought
+            fallback_computed_stats = (
+                compute_deterministic_ask_data_summary(ask_data_evidence)
+                if ask_data_evidence
+                and not has_code_analysis
+                and any(
+                    evidence_needs_code_analysis(item)
+                    for item in ask_data_evidence
+                )
+                else None
+            )
+            if fallback_computed_stats:
+                logger.info(
+                    "AskData anti-laziness fallback stats computed run_id=%s scenes=%d",
+                    run_id,
+                    len(fallback_computed_stats),
+                )
+
+            final_answer = ""
+            last_finish_reason = None
+            last_usage = None
+            used_effort = "xhigh"
+            for attempt_effort in ("xhigh", "medium"):
+                used_effort = attempt_effort
+                if attempt_effort != "xhigh":
+                    logger.warning(
+                        "ReAct final answer returned no text at reasoning_effort=xhigh "
+                        "finish_reason=%s usage=%s; retrying with reasoning_effort=%s model=%s run_id=%s",
+                        last_finish_reason,
+                        last_usage,
+                        attempt_effort,
+                        model_name,
+                        run_id,
                     )
-                    previous_thought = current_thought
-                    if thought_delta:
-                        final_thought_parts.append(thought_delta)
+                    previous_thought = ""
+                    previous_text = ""
+                    last_finish_reason = None
+                    last_usage = None
+                    if final_thought_parts:
+                        sep = "\n\n---\n\n"
+                        final_thought_parts.append(sep)
                         yield _sse_event(
                             {
                                 "type": "step.thought",
                                 "id": final_step_id,
-                                "content": thought_delta,
+                                "content": sep,
                             }
                         )
-                if output.has_text:
-                    current_text = output.text or ""
-                    text_delta = (
-                        current_text[len(previous_text) :]
-                        if current_text.startswith(previous_text)
-                        else current_text
-                    )
-                    previous_text = current_text
-                    if text_delta:
-                        if ask_data_evidence and not final_answer_parts:
-                            logger.info(
-                                "AskData final response first text run_id=%s final_to_text_ms=%d",
-                                run_id,
-                                int((monotonic() - final_step_started) * 1000),
-                            )
-                        final_answer_parts.append(text_delta)
-                        yield _sse_event(
-                            {"type": "final.chunk", "content": text_delta}
+                final_request = build_react_final_answer_request(
+                    model=model_name,
+                    user_request=user_input,
+                    answer_draft=answer_draft,
+                    history_steps=history_steps,
+                    ask_data_evidence=ask_data_evidence,
+                    fallback_computed_stats=fallback_computed_stats,
+                    temperature=dialogue.temperature or 0.2,
+                    reasoning_effort=attempt_effort,
+                )
+                async for output in final_llm_client.generate_stream(final_request):
+                    if not output.success:
+                        raise RuntimeError(output.error_message)
+                    if getattr(output, "finish_reason", None):
+                        last_finish_reason = output.finish_reason
+                    if getattr(output, "usage", None):
+                        last_usage = output.usage
+                    if output.has_thinking:
+                        current_thought = output.thinking_text or ""
+                        thought_delta = (
+                            current_thought[len(previous_thought) :]
+                            if current_thought.startswith(previous_thought)
+                            else current_thought
                         )
-            final_answer = "".join(final_answer_parts).strip()
+                        previous_thought = current_thought
+                        if thought_delta:
+                            final_thought_parts.append(thought_delta)
+                            yield _sse_event(
+                                {
+                                    "type": "step.thought",
+                                    "id": final_step_id,
+                                    "content": thought_delta,
+                                }
+                            )
+                    if output.has_text:
+                        current_text = output.text or ""
+                        text_delta = (
+                            current_text[len(previous_text) :]
+                            if current_text.startswith(previous_text)
+                            else current_text
+                        )
+                        previous_text = current_text
+                        if text_delta:
+                            if ask_data_evidence and not final_answer_parts:
+                                logger.info(
+                                    "AskData final response first text run_id=%s effort=%s final_to_text_ms=%d",
+                                    run_id,
+                                    attempt_effort,
+                                    int((monotonic() - final_step_started) * 1000),
+                                )
+                            final_answer_parts.append(text_delta)
+                            yield _sse_event(
+                                {"type": "final.chunk", "content": text_delta}
+                            )
+                final_answer = "".join(final_answer_parts).strip()
+                if final_answer:
+                    break
             if not final_answer:
-                raise RuntimeError("Final answer model returned no text")
+                raise RuntimeError(
+                    f"Final answer model returned no text (finish_reason={last_finish_reason}, usage={last_usage})"
+                )
+            logger.info(
+                "ReAct final answer completed model=%s run_id=%s effort=%s finish_reason=%s elapsed_ms=%d usage=%s",
+                model_name,
+                run_id,
+                used_effort,
+                last_finish_reason,
+                int((monotonic() - final_step_started) * 1000),
+                last_usage,
+            )
             final_content = final_answer
         except Exception as exc:
             final_step_status = "failed"
@@ -4795,7 +4850,8 @@ Parameters: {{"todos": [{{...}}]}}
             )
             final_content = (
                 render_ask_data_fallback(ask_data_evidence)
-                if direct_ask_data_reply
+                if (direct_ask_data_reply or not (answer_draft or "").strip())
+                and ask_data_evidence
                 else answer_draft
             )
 
@@ -5037,6 +5093,132 @@ async def download_agent_file(
         filename=filename,
         media_type="application/octet-stream",
     )
+
+
+def _read_csv_preview_page(
+    resolved_path: str, *, page: int = 1, page_size: int = 50
+) -> Dict[str, Any]:
+    """Stream-read a single page of a CSV file with constant memory overhead."""
+    page = max(1, int(page))
+    page_size = max(1, min(200, int(page_size)))
+    offset = (page - 1) * page_size
+    size_bytes = os.path.getsize(resolved_path)
+
+    last_err: Optional[Exception] = None
+    for encoding in ("utf-8-sig", "utf-8", "gb18030"):
+        try:
+            columns: List[str] = []
+            rows: List[Dict[str, str]] = []
+            total_rows = 0
+            with open(resolved_path, "r", encoding=encoding, newline="") as handle:
+                reader = csv.reader(handle)
+                header = next(reader, None)
+                if header is None:
+                    return {
+                        "file_name": os.path.basename(resolved_path),
+                        "columns": [],
+                        "rows": [],
+                        "page": page,
+                        "page_size": page_size,
+                        "total_rows": 0,
+                        "size_bytes": size_bytes,
+                    }
+                columns = [str(col) for col in header]
+                for row_idx, values in enumerate(reader):
+                    total_rows += 1
+                    if offset <= row_idx < offset + page_size:
+                        rows.append(
+                            {
+                                col: (values[i] if i < len(values) else "")
+                                for i, col in enumerate(columns)
+                            }
+                        )
+            return {
+                "file_name": os.path.basename(resolved_path),
+                "columns": columns,
+                "rows": rows,
+                "page": page,
+                "page_size": page_size,
+                "total_rows": total_rows,
+                "size_bytes": size_bytes,
+            }
+        except UnicodeDecodeError as exc:
+            last_err = exc
+            continue
+    raise ValueError(f"Unsupported CSV encoding: {last_err}")
+
+
+@router.get("/v1/agent/files/preview")
+async def preview_agent_csv_file(
+    request: Request,
+    file_path: str = Query(..., description="Path to the CSV file to preview"),
+    page: int = Query(1, ge=1, description="1-based page number"),
+    page_size: int = Query(50, ge=1, le=200, description="Rows per page"),
+    user_token: UserRequest = Depends(get_user_from_headers),
+):
+    """Return a paginated slice of a session CSV dataset without loading the whole file into the browser."""
+    from fastapi import HTTPException
+
+    from dbgpt.configs.model_config import PILOT_PATH, ROOT_PATH
+    from dbgpt_app.scene.ask_data.security import principal_from_user
+
+    authenticated_user = getattr(request.state, "user", None)
+    if authenticated_user is None and (
+        getattr(request.app.state, "auth_required", False)
+        or getattr(request.app.state, "ask_data_principal_resolver", None) is not None
+    ):
+        raise HTTPException(status_code=401, detail="Authentication required")
+
+    raw_path = str(file_path or "").strip()
+    if not raw_path:
+        raise HTTPException(status_code=400, detail="file_path is required")
+    if not os.path.isabs(raw_path):
+        raw_path = os.path.join(ROOT_PATH, raw_path)
+
+    try:
+        resolved = os.path.realpath(raw_path)
+    except (ValueError, OSError):
+        raise HTTPException(status_code=400, detail="Invalid file path")
+
+    tmp_root = os.path.realpath(os.path.join(PILOT_PATH, "tmp"))
+    if not resolved.startswith(tmp_root + os.sep):
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: preview is restricted to session dataset files",
+        )
+    if not resolved.lower().endswith(".csv"):
+        raise HTTPException(
+            status_code=400,
+            detail="Only CSV files are supported for table preview",
+        )
+    if not os.path.isfile(resolved):
+        raise HTTPException(status_code=404, detail="File not found")
+
+    if authenticated_user is not None:
+        principal = principal_from_user(authenticated_user)
+        if not principal.is_platform_admin:
+            rel_parts = Path(resolved).relative_to(Path(tmp_root)).parts
+            if len(rel_parts) >= 2:
+                conv_uid = rel_parts[0]
+                try:
+                    conv_serve = ConversationServe.get_instance(CFG.SYSTEM_APP)
+                    conv_obj = conv_serve.conv_storage.get_one({"conv_uid": conv_uid})
+                    conv_owner = (
+                        getattr(conv_obj, "user_name", None)
+                        if conv_obj is not None
+                        else None
+                    )
+                    if conv_owner and str(conv_owner) != str(principal.user_id):
+                        raise HTTPException(status_code=403, detail="Access denied")
+                except HTTPException:
+                    raise
+                except Exception:
+                    pass
+
+    try:
+        return _read_csv_preview_page(resolved, page=page, page_size=page_size)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to preview CSV: {exc}")
 
 
 @router.get("/v1/agent/skills/download")

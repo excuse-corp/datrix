@@ -247,7 +247,12 @@ class Neo4jOntologyStore:
             snapshot_id=snapshot_id,
         ).consume()
 
-    def sync_snapshot(self, snapshot: Any) -> dict[str, Any]:
+    def sync_snapshot(
+        self,
+        snapshot: Any,
+        *,
+        scene_fields_by_scene: dict[str, set[str]] | None = None,
+    ) -> dict[str, Any]:
         """Synchronize one already-compiled OntologySnapshot idempotently."""
         if not self.enabled:
             return {
@@ -262,6 +267,7 @@ class Neo4jOntologyStore:
                 ontology_id=snapshot.ontology_id,
                 revision=snapshot.revision,
                 source_scene_snapshots=list(snapshot.source_scene_snapshots),
+                scene_fields_by_scene=scene_fields_by_scene,
             )
         except Exception as exc:
             raise Neo4jOntologyError(f"三层本体规范化失败：{exc}") from exc

@@ -82,6 +82,7 @@
 
 .dataman-login-form {
   width: 100%;
+  color-scheme: light;
 }
 .dataman-login-form .ant-input-affix-wrapper {
   border-radius: 12px;

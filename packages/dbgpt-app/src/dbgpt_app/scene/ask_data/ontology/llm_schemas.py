@@ -52,6 +52,7 @@ class SceneEntityCandidate(BaseModel):
         "status",
         "other",
     ]
+    bound_fields: list[str] = Field(default_factory=list)
     evidence: list[Evidence] = Field(default_factory=list)
 
 
@@ -120,6 +121,15 @@ class SceneBinding(BaseModel):
     semantic_key: str = Field(min_length=1)
 
 
+class SourceObjectRef(BaseModel):
+    """Lightweight reference from a global object back to a Stage-1 scene candidate."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scene_id: str = Field(min_length=1)
+    local_id: str = Field(min_length=1)
+
+
 class SourceMetricRef(BaseModel):
     """Traceability from a global metric to an explicit scene metric."""
 
@@ -128,8 +138,8 @@ class SourceMetricRef(BaseModel):
     scene_id: str = Field(min_length=1)
     metric_id: str = Field(min_length=1)
     semantic_key: str | None = None
-    section: str = Field(min_length=1)
-    evidence: list[Evidence] = Field(min_length=1)
+    section: str | None = None
+    evidence: list[Evidence] = Field(default_factory=list)
 
 
 class GlobalEntity(BaseModel):
@@ -142,6 +152,8 @@ class GlobalEntity(BaseModel):
     definition: str = Field(min_length=1)
     business_analysis_role: str = Field(min_length=1)
     source_scenes: list[str] = Field(default_factory=list)
+    source_entity_refs: list[SourceObjectRef] = Field(default_factory=list)
+    bound_fields: list[str] = Field(default_factory=list)
     evidence: list[Evidence] = Field(default_factory=list)
 
 
@@ -181,6 +193,7 @@ class GlobalRelation(BaseModel):
     target_entity_id: str = Field(min_length=1)
     cardinality: str | None = None
     analysis_meaning: str = Field(min_length=1)
+    source_relation_refs: list[SourceObjectRef] = Field(default_factory=list)
     evidence: list[Evidence] = Field(default_factory=list)
 
 
@@ -248,7 +261,17 @@ class ResultAnalysisRule(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(min_length=1)
+    rule_type: (
+        Literal[
+            "calculation_hygiene",
+            "caliber_guardrail",
+            "anomaly_check",
+            "cross_scene_boundary",
+        ]
+        | None
+    ) = None
     trigger: str = Field(min_length=1)
+    trigger_keywords: list[str] = Field(default_factory=list)
     guidance: str = Field(min_length=1)
     applies_to_entities: list[str] = Field(default_factory=list)
     applies_to_metrics: list[str] = Field(default_factory=list)
@@ -276,7 +299,12 @@ class OntologyGenerationResult(BaseModel):
     markdown: str
     synthesis: GlobalOntologySynthesis | None = None
     mode: Literal["llm", "rules"] = "llm"
+    strategy: Literal["incremental", "full"] = "full"
+    base_revision: int | None = None
     source_count: int = 0
+    cached_scene_count: int = 0
+    extracted_scene_count: int = 0
+    inherited_review_count: int = 0
     entity_count: int = 0
     metric_count: int = 0
     relation_count: int = 0
@@ -305,4 +333,5 @@ __all__ = [
     "SceneOntologyExtraction",
     "SceneRelationCandidate",
     "SourceMetricRef",
+    "SourceObjectRef",
 ]

@@ -77,7 +77,13 @@ export default function MonacoEditor({
       value={editorValue}
       defaultLanguage={language}
       onChange={onChange}
-      theme={interfaceStyle === 'terminal' ? 'dataman-terminal' : context?.mode !== 'dark' ? 'github' : 'githubDark'}
+      theme={
+        interfaceStyle === 'terminal'
+          ? 'dataman-terminal'
+          : interfaceStyle === 'slate' || context?.mode === 'dark'
+            ? 'githubDark'
+            : 'github'
+      }
       options={{
         minimap: {
           enabled: false,

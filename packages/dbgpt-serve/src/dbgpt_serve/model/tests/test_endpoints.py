@@ -356,3 +356,66 @@ async def test_set_default_model_rejects_unhealthy_llm(monkeypatch, tmp_path):
 
 
 # Add more test cases according to your own logic
+
+
+def test_order_llm_model_names_puts_default_first_and_is_deterministic(
+    monkeypatch, tmp_path
+):
+    from ..api import endpoints
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(endpoints, "_configured_default_llm", lambda: None)
+
+    assert endpoints.order_llm_model_names(
+        ["z-model", "a-model", "m-model", "a-model"]
+    ) == ["a-model", "m-model", "z-model"]
+
+    monkeypatch.setattr(endpoints, "_configured_default_llm", lambda: "m-model")
+    assert endpoints.order_llm_model_names(["z-model", "a-model", "m-model"]) == [
+        "m-model",
+        "a-model",
+        "z-model",
+    ]
+
+    (tmp_path / "pilot" / "meta_data").mkdir(parents=True)
+    (tmp_path / "pilot" / "meta_data" / "default_model.json").write_text(
+        '{"model_name": "z-model"}', encoding="utf-8"
+    )
+    assert endpoints.order_llm_model_names(["a-model", "m-model", "z-model"]) == [
+        "z-model",
+        "a-model",
+        "m-model",
+    ]
+
+
+def test_resolve_default_model_fallback_is_deterministic(monkeypatch, tmp_path):
+    from ..api import endpoints
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(endpoints, "_configured_default_llm", lambda: None)
+
+    resp_z = ModelResponse(
+        model_name="z-model",
+        worker_type="llm",
+        host="127.0.0.1",
+        port=7771,
+        manager_host="127.0.0.1",
+        manager_port=7771,
+        healthy=True,
+        check_healthy=True,
+    )
+    resp_a = ModelResponse(
+        model_name="a-model",
+        worker_type="llm",
+        host="127.0.0.1",
+        port=7771,
+        manager_host="127.0.0.1",
+        manager_port=7771,
+        healthy=True,
+        check_healthy=True,
+    )
+
+    resolved_1 = endpoints._resolve_default_model([resp_z, resp_a])
+    resolved_2 = endpoints._resolve_default_model([resp_a, resp_z])
+    assert resolved_1["model_name"] == "a-model"
+    assert resolved_2["model_name"] == "a-model"

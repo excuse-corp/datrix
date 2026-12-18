@@ -16,7 +16,7 @@ html[data-interface-style='dashboard'] {
   --dashboard-radius: 20px;
   --dashboard-shadow: 0 14px 36px rgba(32, 120, 100, 0.08);
   --dashboard-shadow-strong: 0 22px 50px rgba(32, 120, 100, 0.13);
-  --dashboard-font: "Manrope", "Inter", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+  --dashboard-font: 'Manrope', 'Inter', 'Noto Sans SC', 'Microsoft YaHei', system-ui, sans-serif;
 }
 
 html[data-interface-style='dashboard'] body,
@@ -40,7 +40,9 @@ html[data-interface-style='dashboard'] .dataman-main-workspace {
   background: #f8fcfa !important;
   border: 1px solid rgba(32, 159, 133, 0.12);
   border-radius: 28px;
-  box-shadow: 0 26px 64px rgba(29, 93, 76, 0.2), 0 4px 14px rgba(29, 93, 76, 0.1);
+  box-shadow:
+    0 26px 64px rgba(29, 93, 76, 0.2),
+    0 4px 14px rgba(29, 93, 76, 0.1);
   position: relative;
   z-index: 1;
 }
@@ -113,7 +115,10 @@ html[data-interface-style='dashboard'] .dashboard-sidebar .industrial-nav-item-a
 html[data-interface-style='dashboard'] .dashboard-sidebar .flex-1.overflow-y-auto a {
   border-radius: 12px !important;
   color: rgba(255, 255, 255, 0.7) !important;
-  transition: background-color 160ms ease, color 160ms ease, transform 160ms ease;
+  transition:
+    background-color 160ms ease,
+    color 160ms ease,
+    transform 160ms ease;
 }
 
 html[data-interface-style='dashboard'] .dashboard-sidebar .industrial-nav-item:hover,
@@ -197,7 +202,10 @@ html[data-interface-style='dashboard'] .dashboard-sidebar-compact .dashboard-sid
   border-radius: 14px !important;
   background: rgba(255, 255, 255, 0.1);
   color: rgba(255, 255, 255, 0.88);
-  transition: background-color 160ms ease, color 160ms ease, border-color 160ms ease;
+  transition:
+    background-color 160ms ease,
+    color 160ms ease,
+    border-color 160ms ease;
 }
 
 html[data-interface-style='dashboard'] .dashboard-sidebar-bottom-control:hover,
@@ -234,7 +242,10 @@ html[data-interface-style='dashboard'] .dashboard-sidebar-compact-bottom .interf
   border-radius: 14px !important;
   background: rgba(255, 255, 255, 0.1) !important;
   color: rgba(255, 255, 255, 0.88) !important;
-  transition: background-color 160ms ease, color 160ms ease, border-color 160ms ease;
+  transition:
+    background-color 160ms ease,
+    color 160ms ease,
+    border-color 160ms ease;
 }
 
 html[data-interface-style='dashboard'] .dashboard-sidebar-compact-bottom .dashboard-sidebar-compact-item:hover,
@@ -311,7 +322,9 @@ html[data-interface-style='dashboard'] .dashboard-main-canvas {
   background: var(--dashboard-surface) !important;
   border: 1px solid var(--dashboard-line);
   border-radius: 24px;
-  box-shadow: 0 22px 52px rgba(32, 120, 100, 0.18), 0 2px 10px rgba(32, 120, 100, 0.08);
+  box-shadow:
+    0 22px 52px rgba(32, 120, 100, 0.18),
+    0 2px 10px rgba(32, 120, 100, 0.08);
   position: relative;
   z-index: 2;
 }
@@ -358,7 +371,9 @@ html[data-interface-style='dashboard'] .dashboard-chat-primary-panel {
   border: 1px solid rgba(32, 159, 133, 0.2) !important;
   border-radius: 24px;
   background: var(--dashboard-surface) !important;
-  box-shadow: 0 24px 54px rgba(29, 93, 76, 0.19), 0 3px 10px rgba(29, 93, 76, 0.1);
+  box-shadow:
+    0 24px 54px rgba(29, 93, 76, 0.19),
+    0 3px 10px rgba(29, 93, 76, 0.1);
   z-index: 2;
 }
 
@@ -375,9 +390,7 @@ html[data-interface-style='dashboard']
   max-width: none !important;
 }
 
-html[data-interface-style='dashboard']
-  .dashboard-chat-host
-  .dashboard-chat-primary-panel.dashboard-chat-panel-open {
+html[data-interface-style='dashboard'] .dashboard-chat-host .dashboard-chat-primary-panel.dashboard-chat-panel-open {
   flex: 1 1 0% !important;
   width: auto !important;
   max-width: none !important;
@@ -609,6 +622,186 @@ html[data-interface-style='dashboard'] .model-worker-type-tag.ant-tag {
   color: var(--dashboard-ink) !important;
 }
 
+/* Skills Page (Dashboard Mint + White) */
+html[data-interface-style='dashboard'] .dashboard-skills-page .skills-search-icon {
+  color: var(--dashboard-faint);
+}
+
+html[data-interface-style='dashboard'] .dashboard-skills-page .skills-filter-group {
+  background: var(--dashboard-surface-soft);
+  border: 1px solid var(--dashboard-line);
+  border-radius: 12px;
+}
+
+html[data-interface-style='dashboard'] .dashboard-skills-page .skills-filter-pill {
+  color: var(--dashboard-muted);
+  border-radius: 9px;
+}
+
+html[data-interface-style='dashboard'] .dashboard-skills-page .skills-filter-pill:hover {
+  color: var(--dashboard-ink);
+  background: rgba(255, 255, 255, 0.72);
+}
+
+html[data-interface-style='dashboard'] .dashboard-skills-page .skills-filter-pill-active {
+  background: var(--dashboard-surface);
+  border-color: rgba(32, 159, 133, 0.24);
+  color: var(--dashboard-primary);
+  font-weight: 700;
+  box-shadow: 0 2px 8px rgba(32, 120, 100, 0.08);
+}
+
+html[data-interface-style='dashboard'] .dashboard-skills-page .skills-result-meta,
+html[data-interface-style='dashboard'] .dashboard-skills-page .skills-meta-text,
+html[data-interface-style='dashboard'] .skills-detail-modal .skills-meta-text {
+  color: var(--dashboard-muted);
+}
+
+html[data-interface-style='dashboard'] .dashboard-skills-page .skills-empty-box {
+  background: var(--dashboard-surface-soft);
+  border: 1px solid var(--dashboard-line);
+  border-radius: 18px;
+}
+
+html[data-interface-style='dashboard'] .dashboard-skills-page .skills-card {
+  background: var(--dashboard-surface);
+  border: 1px solid var(--dashboard-line);
+  border-radius: 18px;
+  box-shadow: 0 8px 24px rgba(32, 120, 100, 0.06);
+}
+
+html[data-interface-style='dashboard'] .dashboard-skills-page .skills-card:hover {
+  border-color: var(--dashboard-primary);
+  box-shadow: var(--dashboard-shadow-strong);
+  transform: translateY(-2px);
+}
+
+html[data-interface-style='dashboard'] .dashboard-skills-page .skills-card-disabled {
+  background: #f8fbf9;
+  border-color: var(--dashboard-line);
+  box-shadow: none;
+}
+
+html[data-interface-style='dashboard'] .dashboard-skills-page .skills-card-disabled:hover {
+  background: var(--dashboard-surface);
+  border-color: rgba(32, 159, 133, 0.42);
+  box-shadow: var(--dashboard-shadow);
+}
+
+html[data-interface-style='dashboard'] .dashboard-skills-page .skills-card-icon,
+html[data-interface-style='dashboard'] .skills-detail-modal .skills-card-icon {
+  background: var(--dashboard-primary-soft);
+  border: 1px solid rgba(32, 159, 133, 0.16);
+  color: var(--dashboard-primary);
+  border-radius: 11px;
+}
+
+html[data-interface-style='dashboard'] .dashboard-skills-page .skills-card-disabled .skills-card-icon {
+  background: #edf3f0;
+  border-color: var(--dashboard-line);
+  color: var(--dashboard-muted);
+}
+
+html[data-interface-style='dashboard'] .dashboard-skills-page .skills-card-title {
+  color: var(--dashboard-ink);
+}
+
+html[data-interface-style='dashboard'] .dashboard-skills-page .skills-card-disabled .skills-card-title {
+  color: var(--dashboard-muted);
+}
+
+html[data-interface-style='dashboard'] .dashboard-skills-page .skills-card-desc {
+  color: var(--dashboard-muted);
+}
+
+html[data-interface-style='dashboard'] .dashboard-skills-page .skills-card-footer {
+  border-top-color: var(--dashboard-line);
+}
+
+html[data-interface-style='dashboard'] .skills-badge-official {
+  background: var(--dashboard-primary-soft);
+  border-color: rgba(32, 159, 133, 0.22);
+  color: var(--dashboard-primary-dark);
+}
+
+html[data-interface-style='dashboard'] .skills-badge-custom {
+  background: var(--dashboard-surface-soft);
+  border-color: var(--dashboard-line);
+  color: var(--dashboard-ink);
+}
+
+html[data-interface-style='dashboard'] .skills-badge-muted {
+  background: #f1f5f3;
+  border-color: var(--dashboard-line);
+  color: var(--dashboard-muted);
+}
+
+html[data-interface-style='dashboard'] .dashboard-skills-page .skills-card-detail-link {
+  color: var(--dashboard-muted);
+}
+
+html[data-interface-style='dashboard'] .dashboard-skills-page .skills-card:hover .skills-card-detail-link {
+  color: var(--dashboard-primary);
+}
+
+html[data-interface-style='dashboard'] .dashboard-skills-page .skills-card-more-btn,
+html[data-interface-style='dashboard'] .skills-detail-modal .skills-modal-icon-btn {
+  color: var(--dashboard-muted);
+}
+
+html[data-interface-style='dashboard'] .dashboard-skills-page .skills-card-more-btn:hover,
+html[data-interface-style='dashboard'] .skills-detail-modal .skills-modal-icon-btn:hover {
+  background: var(--dashboard-primary-soft);
+  color: var(--dashboard-primary);
+}
+
+html[data-interface-style='dashboard'] .dashboard-skills-page .ant-switch:not(.ant-switch-checked) {
+  background: #cbd8d3 !important;
+}
+
+html[data-interface-style='dashboard'] .dashboard-skills-page .ant-switch.ant-switch-checked {
+  background: var(--dashboard-primary) !important;
+}
+
+html[data-interface-style='dashboard'] .skills-detail-modal .skills-detail-header {
+  border-bottom-color: var(--dashboard-line);
+}
+
+html[data-interface-style='dashboard'] .skills-detail-modal .skills-detail-title {
+  color: var(--dashboard-ink);
+}
+
+html[data-interface-style='dashboard'] .skills-detail-modal .skills-detail-sidebar {
+  background: var(--dashboard-surface-soft);
+  border-right-color: var(--dashboard-line);
+}
+
+html[data-interface-style='dashboard'] .skills-detail-modal .skills-detail-yaml {
+  background: var(--dashboard-surface-soft);
+  border-color: var(--dashboard-line);
+}
+
+html[data-interface-style='dashboard'] .skills-detail-modal .skills-detail-yaml-header {
+  border-bottom-color: var(--dashboard-line);
+}
+
+html[data-interface-style='dashboard'] .skills-detail-modal .skills-detail-yaml-pre {
+  color: var(--dashboard-ink);
+}
+
+html[data-interface-style='dashboard'] .dashboard-skills-page .ant-input-affix-wrapper .ant-input,
+html[data-interface-style='dashboard'] .dashboard-skills-page .ant-input-affix-wrapper .ant-input:focus {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+
+@media (max-width: 767px) {
+  html[data-interface-style='dashboard'] .skills-detail-modal .skills-detail-sidebar {
+    border-bottom-color: var(--dashboard-line);
+  }
+}
+
 html[data-interface-style='dashboard'] .ant-btn-primary,
 html[data-interface-style='dashboard'] .bg-button-gradient {
   background: var(--dashboard-primary) !important;
@@ -705,7 +898,9 @@ html[data-interface-style='dashboard'] .dashboard-main-canvas .ant-select-focuse
   html[data-interface-style='dashboard'] .dataman-main-workspace {
     margin: 8px;
     border-radius: 20px;
-    box-shadow: 0 18px 42px rgba(29, 93, 76, 0.16), 0 3px 10px rgba(29, 93, 76, 0.08);
+    box-shadow:
+      0 18px 42px rgba(29, 93, 76, 0.16),
+      0 3px 10px rgba(29, 93, 76, 0.08);
   }
 
   html[data-interface-style='dashboard'] .dashboard-main-canvas {

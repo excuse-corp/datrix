@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import re
 
 from ..scene.markdown import SemanticMarkdownParser, split_scene_documents
@@ -86,13 +88,20 @@ def validate_global_synthesis(
     synthesis: GlobalOntologySynthesis,
     sources: list[OntologySceneSource],
     extractions: list[SceneOntologyExtraction] | None = None,
+    *,
+    existing_entity_ids: set[str] | None = None,
+    existing_metric_ids: set[str] | None = None,
 ) -> list[str]:
     scene_ids = {source.scene_id for source in sources}
     source_by_scene = {source.scene_id: source for source in sources}
     warnings: list[str] = []
 
-    entity_ids = {entity.id for entity in synthesis.entities}
-    metric_ids = {metric.id for metric in synthesis.metrics}
+    entity_ids = {entity.id for entity in synthesis.entities} | set(
+        existing_entity_ids or ()
+    )
+    metric_ids = {metric.id for metric in synthesis.metrics} | set(
+        existing_metric_ids or ()
+    )
     domain_by_scene = {source.scene_id: source.domain_id for source in sources}
     extraction_by_scene = {
         extraction.scene_id: extraction for extraction in extractions or []
@@ -125,6 +134,27 @@ def validate_global_synthesis(
             )
         assert_domain_namespace(entity.id, effective_domain)
         warnings.extend(_evidence_warnings(entity.evidence, source_by_scene))
+        for raw_bf in entity.bound_fields:
+            cleaned_bf = str(raw_bf or "").strip().strip("`")
+            if not cleaned_bf:
+                continue
+            normalized_bf = cleaned_bf.replace(":", ".", 1) if ":" in cleaned_bf and "." not in cleaned_bf else cleaned_bf
+            if "." in normalized_bf:
+                bf_scene, bf_field = normalized_bf.split(".", 1)
+                _assert_scenes([bf_scene], scene_ids, entity.id)
+                src_obj = source_by_scene.get(bf_scene)
+                if src_obj is not None:
+                    haystack = "\n".join(
+                        [
+                            src_obj.data_dictionary_md or "",
+                            src_obj.semantic_md or "",
+                            json.dumps(src_obj.query_capabilities or {}, ensure_ascii=False),
+                        ]
+                    )
+                    if bf_field and bf_field not in haystack:
+                        warnings.append(
+                            f"实体 {entity.id} 的映射字段 {normalized_bf} 未在场景 {bf_scene} 的数据字典或语义文档中直接出现。"
+                        )
 
     for metric in synthesis.metrics:
         _assert_scenes(metric.source_scenes, scene_ids, metric.id)
@@ -204,6 +234,11 @@ def validate_global_synthesis(
                 raise OntologyLLMValidationError(
                     "ONTOLOGY_METRIC_SOURCE_INVALID",
                     f"指标 {metric.id} 的来源证据必须引用场景级指标中的原始证据。",
+                )
+            if not str(source_ref.section or "").strip():
+                raise OntologyLLMValidationError(
+                    "ONTOLOGY_METRIC_SOURCE_INVALID",
+                    f"指标 {metric.id} 缺少来源语义文档区段。",
                 )
             candidate_sections = (
                 {item.section for item in candidate.evidence if item.section}
@@ -316,14 +351,23 @@ def validate_global_synthesis(
 
     for path in synthesis.cross_scene_analysis_paths:
         _assert_scenes(path.scenes, scene_ids, path.id)
-        if len(set(path.scenes)) != 2:
+        if len(set(path.scenes)) < 2:
             warnings.append(
-                f"跨场景路径 {path.id} 必须明确两个不同的来源场景；当前保持候选状态。"
+                f"跨场景路径 {path.id} 必须至少明确两个不同的来源场景；当前保持候选状态。"
             )
-        if not path.mapping_source:
-            warnings.append(f"跨场景路径 {path.id} 缺少业务映射依据，保持候选状态。")
-        if not path.join_keys:
-            warnings.append(f"跨场景路径 {path.id} 未提供关联键，不能作为桥接使用。")
+        if path.relation_type == "not_comparable":
+            if not path.forbidden_inferences:
+                warnings.append(
+                    f"不可直接关联边界 {path.id} 缺少禁止推断说明，保持候选状态。"
+                )
+        else:
+            if not path.mapping_source:
+                warnings.append(f"跨场景路径 {path.id} 缺少业务映射依据，保持候选状态。")
+            if (
+                path.relation_type != "related_but_not_equivalent"
+                and not path.join_keys
+            ):
+                warnings.append(f"跨场景路径 {path.id} 未提供关联键，不能作为桥接使用。")
         unknown_entities = [item for item in path.entities if item not in entity_ids]
         if unknown_entities:
             raise OntologyLLMValidationError(

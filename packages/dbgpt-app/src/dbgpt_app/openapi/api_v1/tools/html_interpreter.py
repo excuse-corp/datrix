@@ -47,24 +47,31 @@ async def _build_dashboard_report(report: dict, conv_id: str) -> str:
     return str(path)
 
 
+def _normalize_dashboard_report(report: Any) -> dict[str, Any]:
+    if isinstance(report, str):
+        try:
+            report = json.loads(report)
+        except json.JSONDecodeError as exc:
+            raise ValueError("dashboard_report 必须是有效的 JSON 对象") from exc
+    if not isinstance(report, dict):
+        raise ValueError("dashboard_report 必须是 JSON 对象")
+    if not isinstance(report.get("data"), dict):
+        raise ValueError("dashboard_report.data 必须是 JSON 对象")
+    return report
+
+
 def make_html_interpreter(react_state: Dict[str, Any], skills_dir: str):
     @tool(
         description=(
-            "将 HTML 渲染为可交互的网页报告，这是向用户展示网页报告的唯一方式。"
-            "【默认用法】直接传入完整的 HTML 字符串："
-            '{"html": "<html>...</html>", "title": "报告标题"}。'
-            "你需要自己生成完整的 HTML 代码"
-            "（包含 <!DOCTYPE html>、<html>、<head>、<body> 等），"
-            "然后传给 html 参数即可。"
-            "HTML 可以很长，没有长度限制，不需要分段传入。"
-            "【技能模式 - 仅在使用技能时可选】"
-            "如果正在使用技能（skill），可以用模板模式："
-            '{"template_path": "技能名/templates/模板.html", '
+            "将 HTML 渲染为可交互的网页并展示在报告面板。"
+            "支持完整 HTML、模板与数据、HTML 文件路径，以及结构化报告配置。"
+            "结构化报告参数必须是有效 JSON，字符串值中的英文双引号需要转义。"
+            '完整 HTML 示例 {"html": "<html>...</html>", "title": "标题"}。'
+            '模板与数据示例 {"template_path": "技能名/templates/模板.html", '
             '"data": {"KEY": "值"}, "title": "标题"}。'
-            '也可以用文件模式：{"file_path": "/path/to/report.html"}。'
-            'dashboard-data-report 技能可使用 {"dashboard_report": {"data": {...}, '
-            '"calcs": {...}, "brief_delivery": true}, "title": "标题"}，'
-            "一次计算、生成、检查并展示报告。"
+            '文件示例 {"file_path": "/path/to/report.html", "title": "标题"}。'
+            '结构化报告示例 {"dashboard_report": {"data": {...}, '
+            '"calcs": {...}, "brief_delivery": true}, "title": "标题"}。'
         )
     )
     async def html_interpreter(
@@ -84,11 +91,14 @@ def make_html_interpreter(react_state: Dict[str, Any], skills_dir: str):
             try:
                 if html or file_path or template_path:
                     raise ValueError("dashboard_report 单独使用")
+                dashboard_report = _normalize_dashboard_report(dashboard_report)
                 file_path = await _build_dashboard_report(
                     dashboard_report, react_state.get("conv_id") or "default"
                 )
                 if not title or title == "Report":
-                    title = dashboard_report["data"]["meta"]["title"]
+                    meta = dashboard_report["data"].get("meta")
+                    if isinstance(meta, dict):
+                        title = meta.get("title") or title
             except (ValueError, TypeError, KeyError, OSError) as exc:
                 return ActionOutput(
                     is_exe_success=False,

@@ -1,3 +1,4 @@
+import { ChatContext } from '@/app/chat-context';
 import { apiInterceptors, getDefaultModel, getModelList, setDefaultModel, startModel, stopModel } from '@/client/api';
 import ModelForm from '@/components/model/model-form';
 import { useInterfaceStyle } from '@/hooks/use-interface-style';
@@ -9,11 +10,12 @@ import { isDashboardStyle } from '@/utils/interface-style';
 import { EditOutlined, PlusOutlined, StarOutlined } from '@ant-design/icons';
 import { Button, Modal, Tag, message } from 'antd';
 import moment from 'moment';
-import { useEffect, useState } from 'react';
+import { useContext, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 function Models() {
   const { t } = useTranslation();
+  const { setModel, refreshModelList } = useContext(ChatContext);
   const [models, setModels] = useState<Array<IModelData>>([]);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingModel, setEditingModel] = useState<IModelData | null>(null);
@@ -27,6 +29,7 @@ function Models() {
     setModels(res ?? []);
     const [, current] = await apiInterceptors(getDefaultModel());
     setDefaultModelName(current?.model_name ?? null);
+    void refreshModelList();
   }
   async function makeDefault(name: string) {
     if (loading) return;
@@ -35,6 +38,8 @@ function Models() {
       const [, result] = await apiInterceptors(setDefaultModel(name));
       if (result?.model_name) {
         setDefaultModelName(result.model_name);
+        setModel(result.model_name);
+        await refreshModelList({ resetToDefault: true });
         message.success('默认模型已设置');
       }
     } finally {

@@ -17,7 +17,7 @@ def render_ontology_markdown_from_synthesis(
         "## 业务实体",
         "",
         _table(
-            ["ID", "领域", "名称", "别名", "定义", "业务分析角色", "来源场景", "证据"],
+            ["ID", "领域", "名称", "别名", "定义", "业务分析角色", "来源场景", "映射字段", "证据"],
             [
                 [
                     entity.id,
@@ -27,6 +27,7 @@ def render_ontology_markdown_from_synthesis(
                     entity.definition,
                     entity.business_analysis_role,
                     _join(entity.source_scenes),
+                    _join(entity.bound_fields),
                     _evidence(entity.evidence),
                 ]
                 for entity in synthesis.entities
@@ -250,9 +251,17 @@ def _metric_interpretation(metric) -> str:
 def _cross_scene_join_rows(synthesis: GlobalOntologySynthesis) -> list[list[str]]:
     rows: list[list[str]] = []
     for path in synthesis.cross_scene_analysis_paths:
-        if len(path.scenes) < 2 or not path.join_keys:
+        unique_scenes = list(
+            dict.fromkeys(str(s).strip() for s in path.scenes if str(s).strip())
+        )
+        if (
+            len(unique_scenes) != 2
+            or not path.join_keys
+            or not path.mapping_source
+            or path.relation_type == "not_comparable"
+        ):
             continue
-        left, right = path.scenes[0], path.scenes[1]
+        left, right = unique_scenes[0], unique_scenes[1]
         entity = path.entities[0] if path.entities else ""
         rows.append(
             [
@@ -278,19 +287,35 @@ def _cross_scene_join_rows(synthesis: GlobalOntologySynthesis) -> list[list[str]
     return rows
 
 
+_RULE_TYPE_LABELS = {
+    "calculation_hygiene": "计算避坑",
+    "caliber_guardrail": "口径护栏",
+    "anomaly_check": "异常核查",
+    "cross_scene_boundary": "跨场景边界",
+}
+
+
 def _result_rule_lines(synthesis: GlobalOntologySynthesis) -> list[str]:
     if not synthesis.result_analysis_rules:
         return [
             "- 当查询结果返回后，先回答用户问题，"
             "再结合指标含义解释总量、结构、异常和建议。"
         ]
-    return [
-        (
-            f"- {rule.trigger}：{rule.guidance}"
-            f"{_applies_suffix(rule.applies_to_entities, rule.applies_to_metrics)}"
-        )
-        for rule in synthesis.result_analysis_rules
-    ]
+    table_text = _table(
+        ["类型", "触发条件", "触发词", "适用实体", "适用指标", "分析指导"],
+        [
+            [
+                _RULE_TYPE_LABELS.get(str(rule.rule_type or ""), ""),
+                rule.trigger,
+                _join(rule.trigger_keywords),
+                _join(rule.applies_to_entities),
+                _join(rule.applies_to_metrics),
+                rule.guidance,
+            ]
+            for rule in synthesis.result_analysis_rules
+        ],
+    )
+    return [table_text]
 
 
 def _clarification_rule_lines(synthesis: GlobalOntologySynthesis) -> list[str]:

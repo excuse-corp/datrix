@@ -1,3 +1,4 @@
+import useUser from '@/hooks/use-user';
 import MarkdownContext from '@/new-components/common/MarkdownContext';
 import { AttachedConnector } from '@/new-components/connector/types';
 import {
@@ -31,6 +32,7 @@ import {
   QuestionCircleOutlined,
   SearchOutlined,
   TableOutlined,
+  UserOutlined,
 } from '@ant-design/icons';
 import { Button, Tooltip, message } from 'antd';
 import classNames from 'classnames';
@@ -66,6 +68,7 @@ export interface ExecutionStep {
   subtitle?: string;
   description?: string;
   phase?: string;
+  badgeLabel?: string;
   status: StepStatus;
   errorMessage?: string;
   retryResolved?: boolean;
@@ -98,10 +101,15 @@ export interface ArtifactItem {
   mimeType?: string;
   size?: number;
   filePath?: string;
+  rowCount?: number;
+  columnCount?: number;
+  sceneName?: string;
+  truncated?: boolean;
 }
 
 export interface ManusLeftPanelProps {
   sections: ThinkingSection[];
+  showStandaloneAnswer?: boolean;
   activeStepId?: string | null;
   onStepClick?: (stepId: string, sectionId: string) => void;
   isWorking?: boolean;
@@ -356,10 +364,22 @@ const ArtifactCard: React.FC<{
         <div className='text-sm font-medium text-gray-800 dark:text-gray-200 truncate'>{artifact.name}</div>
         <div className='text-[11px] text-gray-400 dark:text-gray-500 flex items-center gap-1.5'>
           <span>{getArtifactTypeLabel(artifact, t)}</span>
+          {artifact.rowCount != null && (
+            <>
+              <span className='text-gray-300 dark:text-gray-600'>·</span>
+              <span>{artifact.rowCount.toLocaleString()} 行</span>
+            </>
+          )}
           {artifact.size != null && (
             <>
               <span className='text-gray-300 dark:text-gray-600'>·</span>
               <span>{formatFileSize(artifact.size)}</span>
+            </>
+          )}
+          {artifact.truncated && (
+            <>
+              <span className='text-gray-300 dark:text-gray-600'>·</span>
+              <span className='text-amber-500'>已截断</span>
             </>
           )}
         </div>
@@ -713,7 +733,7 @@ const StepCard: React.FC<{
     <div
       onClick={onClick}
       className={classNames(
-        'group flex items-center gap-2.5 px-3 py-2 rounded-lg cursor-pointer transition-all duration-200',
+        'slate-step-card group flex items-center gap-2.5 px-3 py-2 rounded-lg cursor-pointer transition-all duration-200',
         'border bg-white dark:bg-[#1a1b1e]',
         'transform',
         {
@@ -753,7 +773,7 @@ const StepCard: React.FC<{
           'text-gray-500': step.type === 'other',
         })}
       >
-        {getTypeLabel(step.type, t)}
+        {step.badgeLabel || getTypeLabel(step.type, t)}
       </span>
       <div className='flex flex-col min-w-0 flex-1'>
         <span className='text-sm font-medium text-gray-800 dark:text-gray-200 truncate'>{step.title}</span>
@@ -868,7 +888,7 @@ const SkillResourceCard: React.FC<{
           {getStepIcon(step.type, step.status)}
         </div>
         <span className='text-[10px] font-medium tracking-wide flex-shrink-0 text-indigo-600 dark:text-indigo-400'>
-          {getTypeLabel(step.type, t)}
+          {step.badgeLabel || getTypeLabel(step.type, t)}
         </span>
         <div className='flex flex-col min-w-0 flex-1'>
           <span className='text-sm font-medium text-gray-800 dark:text-gray-200 truncate'>{resourceName}</span>
@@ -919,14 +939,16 @@ const ThoughtBubble: React.FC<{ text: string | Record<string, unknown> }> = memo
 
 ThoughtBubble.displayName = 'ThoughtBubble';
 
-const FinalResponseContent: React.FC<{ content: string; isStreaming: boolean }> = memo(({ content, isStreaming }) => (
-  <div className='ml-12 mt-2 min-w-0'>
-    <div className='prose prose-sm dark:prose-invert max-w-none text-gray-800 dark:text-gray-200 leading-relaxed'>
-      <MarkdownContext>{content}</MarkdownContext>
+const FinalResponseContent: React.FC<{ content: string; isStreaming?: boolean; className?: string }> = memo(
+  ({ content, isStreaming, className }) => (
+    <div className={classNames('slate-answer-card min-w-0', className)}>
+      <div className='prose prose-sm dark:prose-invert max-w-none text-gray-800 dark:text-gray-200 leading-relaxed'>
+        <MarkdownContext>{content}</MarkdownContext>
+      </div>
+      {isStreaming && <span className='mt-1 inline-block h-4 w-1 animate-pulse bg-blue-500 align-middle' />}
     </div>
-    {isStreaming && <span className='mt-1 inline-block h-4 w-1 animate-pulse bg-blue-500 align-middle' />}
-  </div>
-));
+  ),
+);
 
 FinalResponseContent.displayName = 'FinalResponseContent';
 
@@ -945,7 +967,7 @@ const SectionBlock: React.FC<{
   const totalCount = section.steps.length;
 
   return (
-    <div className='mb-4'>
+    <div className='slate-process-shell mb-4'>
       {/* Section Header */}
       <div className='flex items-center gap-2 mb-3 cursor-pointer group' onClick={() => setIsExpanded(!isExpanded)}>
         {/* Status indicator */}
@@ -971,7 +993,7 @@ const SectionBlock: React.FC<{
 
       {/* Section Content */}
       {isExpanded && (
-        <div className='ml-7 space-y-2 overflow-hidden'>
+        <div className='slate-timeline-list ml-7 space-y-2 overflow-hidden'>
           {stepThoughts?.['initial'] && <ThoughtBubble text={stepThoughts['initial']} />}
 
           {section.steps.map(step => (
@@ -980,7 +1002,7 @@ const SectionBlock: React.FC<{
                 <ThoughtBubble text={stepThoughts[step.id]} />
               )}
               <div
-                className={classNames({
+                className={classNames('slate-timeline-item', {
                   'ml-5 border-l border-slate-200 pl-3 dark:border-slate-700':
                     step.parentId && section.steps.some(parent => parent.id === step.parentId),
                 })}
@@ -999,11 +1021,18 @@ const SectionBlock: React.FC<{
                 assistantText &&
                 !section.steps.some(
                   child => child.parentId === step.id && child.action === 'final_response_thought',
-                ) && <FinalResponseContent content={assistantText} isStreaming={step.status === 'running'} />}
+                ) && (
+                  <FinalResponseContent
+                    content={assistantText}
+                    isStreaming={step.status === 'running'}
+                    className='ml-12 mt-2'
+                  />
+                )}
               {step.action === 'final_response_thought' && assistantText && (
                 <FinalResponseContent
                   content={assistantText}
                   isStreaming={section.steps.some(parent => parent.id === step.parentId && parent.status === 'running')}
+                  className='ml-12 mt-2'
                 />
               )}
               {step.description?.includes('Observation:') && <ObservationFormatter observation={step.description} />}
@@ -1018,8 +1047,23 @@ const SectionBlock: React.FC<{
 SectionBlock.displayName = 'SectionBlock';
 
 // Main Component
+function getUserAvatarLabel(displayName?: string, username?: string): string | null {
+  const raw = (displayName || username || '').trim();
+  if (!raw || /^\d+$/.test(raw)) return null;
+  const cjkMatch = raw.match(/[\u4e00-\u9fff]/);
+  if (cjkMatch) {
+    return cjkMatch[0];
+  }
+  const parts = raw.split(/[\s._-]+/).filter(Boolean);
+  if (parts.length >= 2 && /[a-zA-Z]/.test(parts[0][0]) && /[a-zA-Z]/.test(parts[1][0])) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }
+  return Array.from(raw)[0]?.toUpperCase() || null;
+}
+
 const ManusLeftPanel: React.FC<ManusLeftPanelProps> = ({
   sections,
+  showStandaloneAnswer,
   activeStepId,
   onStepClick,
   isWorking,
@@ -1048,6 +1092,21 @@ const ManusLeftPanel: React.FC<ManusLeftPanelProps> = ({
   errorMessage,
 }) => {
   const { t } = useTranslation();
+  const currentUser = useUser();
+  const userDisplayName: string | undefined = currentUser?.display_name || currentUser?.username;
+  const userAvatarUrl: string | undefined = currentUser?.avatar_url;
+  const userAvatarTitle =
+    currentUser?.display_name && currentUser?.username && currentUser.display_name !== currentUser.username
+      ? `${currentUser.display_name} (@${currentUser.username})`
+      : userDisplayName;
+  const userAvatarLabel = useMemo(
+    () => getUserAvatarLabel(currentUser?.display_name, currentUser?.username),
+    [currentUser?.display_name, currentUser?.username],
+  );
+  const [avatarLoadFailed, setAvatarLoadFailed] = useState(false);
+  useEffect(() => {
+    setAvatarLoadFailed(false);
+  }, [userAvatarUrl]);
   const hasRunningStep = useMemo(
     () => sections.some(section => section.steps.some(step => step.status === 'running')),
     [sections],
@@ -1083,8 +1142,8 @@ const ManusLeftPanel: React.FC<ManusLeftPanelProps> = ({
       textClass: 'text-red-600 dark:text-red-400',
     };
   }, [terminalRunStatus, t]);
-  const hasFinalResponseStep = sections.some(section => section.steps.some(step => step.action === 'final_response'));
-  const showAnswerGenerationStatus = Boolean(isWorking && !hasRunningStep && !hasFinalResponseStep);
+  const finalResponseStep = sections.flatMap(section => section.steps).find(step => step.action === 'final_response');
+  const showAnswerGenerationStatus = Boolean(isWorking && !hasRunningStep && !finalResponseStep);
   const handleStepClick = useCallback(
     (stepId: string, sectionId: string) => {
       onStepClick?.(stepId, sectionId);
@@ -1096,7 +1155,7 @@ const ManusLeftPanel: React.FC<ManusLeftPanelProps> = ({
     <div className='flex flex-col'>
       <div className='px-4 py-4 space-y-4'>
         {userQuery && (
-          <div className='flex justify-end'>
+          <div className='slate-user-row flex justify-end'>
             <div className='max-w-[85%] space-y-2'>
               {filesToShow.map((file, index) => (
                 <div
@@ -1186,15 +1245,31 @@ const ManusLeftPanel: React.FC<ManusLeftPanelProps> = ({
                   </div>
                 </div>
               ))}
-              <div className='rounded-2xl bg-gray-100 dark:bg-[#2a2b2f] px-4 py-3 text-sm text-gray-800 dark:text-gray-200 leading-relaxed'>
+              <div className='slate-user-bubble rounded-2xl bg-gray-100 dark:bg-[#2a2b2f] px-4 py-3 text-sm text-gray-800 dark:text-gray-200 leading-relaxed'>
                 {userQuery}
               </div>
             </div>
+            {(userAvatarUrl || userDisplayName) && (
+              <span className='slate-user-avatar' title={userAvatarTitle}>
+                {userAvatarUrl && !avatarLoadFailed ? (
+                  <img
+                    src={userAvatarUrl}
+                    alt={userAvatarTitle || 'user'}
+                    className='slate-user-avatar-img'
+                    onError={() => setAvatarLoadFailed(true)}
+                  />
+                ) : userAvatarLabel ? (
+                  userAvatarLabel
+                ) : (
+                  <UserOutlined />
+                )}
+              </span>
+            )}
           </div>
         )}
 
         {sections.length > 0 ? (
-          <div className='pt-1'>
+          <div className='slate-assistant-turn pt-1'>
             {sections.map(section => (
               <SectionBlock
                 key={section.id}
@@ -1203,9 +1278,12 @@ const ManusLeftPanel: React.FC<ManusLeftPanelProps> = ({
                 onStepClick={stepId => handleStepClick(stepId, section.id)}
                 defaultExpanded
                 stepThoughts={stepThoughts}
-                assistantText={assistantText}
+                assistantText={showStandaloneAnswer ? undefined : assistantText}
               />
             ))}
+            {showStandaloneAnswer && assistantText && (
+              <FinalResponseContent content={assistantText} isStreaming={finalResponseStep?.status === 'running'} />
+            )}
           </div>
         ) : isWorking ? (
           <div className='px-4 py-6 text-gray-400 space-y-2'>
@@ -1231,11 +1309,9 @@ const ManusLeftPanel: React.FC<ManusLeftPanelProps> = ({
           </div>
         )}
 
-        {assistantText && !hasFinalResponseStep && (
-          <div className='mt-4 px-1'>
-            <div className='prose prose-sm dark:prose-invert max-w-none text-gray-800 dark:text-gray-200 leading-relaxed'>
-              <MarkdownContext>{assistantText}</MarkdownContext>
-            </div>
+        {assistantText && !finalResponseStep && (!showStandaloneAnswer || sections.length === 0) && (
+          <div className='slate-assistant-turn mt-4 px-1'>
+            <FinalResponseContent content={assistantText} />
           </div>
         )}
 

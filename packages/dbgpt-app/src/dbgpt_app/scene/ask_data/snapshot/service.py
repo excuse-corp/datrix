@@ -161,22 +161,43 @@ class SqlSnapshotService:
 
     def active(self, scene_id: str) -> Snapshot | None:
         with self.db_manager.session(commit=False) as session:
-            from ..models.sql_entities import AskDataSnapshotEntity
+            from ..models.sql_entities import (
+                AskDataSceneEntity,
+                AskDataSnapshotEntity,
+            )
 
             entity = (
                 session.query(AskDataSnapshotEntity)
-                .filter_by(scene_id=scene_id, status=SnapshotStatus.ACTIVE.value)
+                .outerjoin(
+                    AskDataSceneEntity,
+                    AskDataSceneEntity.scene_id == AskDataSnapshotEntity.scene_id,
+                )
+                .filter(
+                    AskDataSnapshotEntity.scene_id == scene_id,
+                    AskDataSnapshotEntity.status == SnapshotStatus.ACTIVE.value,
+                    AskDataSceneEntity.soft_deleted_at.is_(None),
+                )
                 .first()
             )
             return self.dao.get_snapshot(entity.snapshot_id) if entity else None
 
     def active_snapshots(self) -> list[Snapshot]:
         with self.db_manager.session(commit=False) as session:
-            from ..models.sql_entities import AskDataSnapshotEntity
+            from ..models.sql_entities import (
+                AskDataSceneEntity,
+                AskDataSnapshotEntity,
+            )
 
             entities = (
                 session.query(AskDataSnapshotEntity)
-                .filter_by(status=SnapshotStatus.ACTIVE.value)
+                .outerjoin(
+                    AskDataSceneEntity,
+                    AskDataSceneEntity.scene_id == AskDataSnapshotEntity.scene_id,
+                )
+                .filter(
+                    AskDataSnapshotEntity.status == SnapshotStatus.ACTIVE.value,
+                    AskDataSceneEntity.soft_deleted_at.is_(None),
+                )
                 .all()
             )
             return [

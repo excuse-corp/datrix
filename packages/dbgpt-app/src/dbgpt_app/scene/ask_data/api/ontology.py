@@ -49,6 +49,19 @@ class OntologyDraftFromScenesRequest(BaseModel):
     expected_revision: int | None = Field(default=None, ge=1)
     apply: bool = False
     mode: Literal["llm", "rules"] | None = None
+    strategy: Literal["incremental", "full"] = "incremental"
+    base_source: Literal["draft", "active"] = "draft"
+    force_reextract: bool = False
+
+
+class OntologyGenerationJobRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: int | None = Field(default=None, ge=1)
+    mode: Literal["llm", "rules"] | None = None
+    strategy: Literal["incremental", "full"] = "incremental"
+    base_source: Literal["draft", "active"] = "draft"
+    force_reextract: bool = False
 
 
 class OntologyPublishRequest(BaseModel):
@@ -64,6 +77,22 @@ class OntologyReviewRequest(BaseModel):
     target_id: str = Field(min_length=1, max_length=128)
     decision: Literal["confirmed", "rejected", "candidate"]
     expected_fingerprint: str = Field(min_length=1, max_length=128)
+    comment: str = Field(default="", max_length=2000)
+
+
+class OntologyBatchReviewItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_type: Literal["node", "edge"]
+    target_id: str = Field(min_length=1, max_length=128)
+    expected_fingerprint: str = Field(min_length=1, max_length=128)
+
+
+class OntologyBatchReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[OntologyBatchReviewItem] = Field(min_length=1, max_length=500)
+    decision: Literal["confirmed", "rejected", "candidate"] = "confirmed"
     comment: str = Field(default="", max_length=2000)
 
 
@@ -133,6 +162,48 @@ def set_default_model(
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"model_name": payload.model_name}), encoding="utf-8")
     return Result.succ({"model_name": payload.model_name})
+
+
+def _known_scene_names(principal: AskDataPrincipal | None = None) -> dict[str, str]:
+    names: dict[str, str] = {}
+    if principal is not None:
+        try:
+            for item in _source_scene_display_refs(principal):
+                if item.get("scene_id") and item.get("scene_name"):
+                    names[str(item["scene_id"])] = str(item["scene_name"])
+        except Exception:
+            pass
+    try:
+        from . import scenes
+
+        repo = scenes.get_scene_service().repository
+        list_scenes = getattr(repo, "list_scenes", None)
+        if callable(list_scenes):
+            for scene in list_scenes():
+                scene_id = str(getattr(scene, "scene_id", "") or "")
+                scene_name = str(getattr(scene, "name", "") or "")
+                if scene_id and scene_name and scene_id not in names:
+                    names[scene_id] = scene_name
+    except Exception:
+        pass
+    return names
+
+
+def _with_scene_names(
+    refs: list[dict[str, Any]] | None,
+    scene_names: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    lookup = scene_names if scene_names is not None else _known_scene_names()
+    enriched: list[dict[str, Any]] = []
+    for item in refs or []:
+        if not isinstance(item, dict):
+            continue
+        copy_item = dict(item)
+        scene_id = str(copy_item.get("scene_id") or "")
+        if scene_id and not copy_item.get("scene_name") and scene_id in lookup:
+            copy_item["scene_name"] = lookup[scene_id]
+        enriched.append(copy_item)
+    return enriched
 
 
 def _revision_payload(revision) -> dict[str, Any]:
@@ -238,12 +309,17 @@ def _source_scene_display_refs(principal: AskDataPrincipal) -> list[dict[str, st
 
 
 def _source_manifest_payload(revision, principal: AskDataPrincipal) -> dict[str, Any]:
+    active_sources = _source_scene_display_refs(principal)
+    names = _known_scene_names(principal)
+    for item in active_sources:
+        if item.get("scene_id") and item.get("scene_name"):
+            names[str(item["scene_id"])] = str(item["scene_name"])
     return {
         "ontology_id": revision.ontology_id,
         "revision": revision.revision,
         "source_type": "active_scenes",
-        "sources": revision.source_scene_snapshots,
-        "active_sources": _source_scene_display_refs(principal),
+        "sources": _with_scene_names(revision.source_scene_snapshots, scene_names=names),
+        "active_sources": active_sources,
     }
 
 
@@ -275,6 +351,7 @@ def get_ontology(
             "draft": _revision_payload(draft),
             "active_snapshot": _snapshot_payload(active) if active else None,
             "source_scenes": _source_scene_display_refs(principal),
+            "scene_names": _known_scene_names(principal),
         },
     }
 
@@ -398,6 +475,28 @@ def review_revision_object(
             comment=payload.comment,
             actor_id=principal.user_id,
             expected_fingerprint=payload.expected_fingerprint,
+            scene_snapshots=_authorized_scene_sources(principal),
+        )
+        return {"status": "succeeded", "data": result}
+    except OntologyServiceError as exc:
+        raise _http_error(exc) from exc
+
+
+@router.post("/revisions/{revision}/reviews/batch")
+def batch_review_revision_objects(
+    revision: int,
+    payload: OntologyBatchReviewRequest,
+    service: OntologyLifecycleService = Depends(get_ontology_service),
+    principal: AskDataPrincipal = Depends(get_principal),
+):
+    _require_admin(principal)
+    try:
+        result = service.batch_review_objects(
+            revision,
+            items=[item.model_dump() for item in payload.items],
+            decision=payload.decision,
+            comment=payload.comment,
+            actor_id=principal.user_id,
             scene_snapshots=_authorized_scene_sources(principal),
         )
         return {"status": "succeeded", "data": result}
@@ -787,6 +886,24 @@ async def generate_from_scenes(
     return await draft_from_active_scenes(payload, service, principal)
 
 
+def _hydrate_job_payload(
+    service: OntologyLifecycleService, job: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    if job is None:
+        return None
+    payload = dict(job)
+    result = payload.get("result")
+    if isinstance(result, dict) and result.get("revision_number") is not None:
+        hydrated = dict(result)
+        try:
+            rev = service.repository.get_revision(int(result["revision_number"]))
+            hydrated["revision"] = _revision_payload(rev)
+        except Exception:
+            pass
+        payload["result"] = hydrated
+    return payload
+
+
 @router.post("/draft/from-active-scenes")
 async def draft_from_active_scenes(
     payload: OntologyDraftFromScenesRequest,
@@ -801,18 +918,80 @@ async def draft_from_active_scenes(
             expected_revision=payload.expected_revision,
             apply=payload.apply,
             mode=payload.mode,
+            strategy=payload.strategy,
+            base_source=payload.base_source,
+            force_reextract=payload.force_reextract,
         )
         return {
             "status": "succeeded",
             "data": {
                 "pending_count": result["pending_count"],
                 "changes": result["changes"],
+                "base_revision": result.get("base_revision"),
+                "base_source": result.get("base_source"),
                 "generation": result.get("generation"),
                 "revision": _revision_payload(result["revision"]),
             },
         }
     except OntologyServiceError as exc:
         raise _http_error(exc) from exc
+
+
+@router.post("/draft/generation-jobs")
+async def start_generation_job(
+    payload: OntologyGenerationJobRequest,
+    service: OntologyLifecycleService = Depends(get_ontology_service),
+    principal: AskDataPrincipal = Depends(get_principal),
+):
+    _require_admin(principal)
+    try:
+        job = service.start_generation_job(
+            scene_snapshots=_authorized_scene_sources(principal),
+            user_id=principal.user_id,
+            expected_revision=payload.expected_revision,
+            mode=payload.mode,
+            strategy=payload.strategy,
+            base_source=payload.base_source,
+            force_reextract=payload.force_reextract,
+        )
+        return {
+            "status": "succeeded",
+            "data": _hydrate_job_payload(service, job),
+        }
+    except OntologyServiceError as exc:
+        raise _http_error(exc) from exc
+
+
+@router.get("/draft/generation-jobs/current")
+def get_current_generation_job(
+    service: OntologyLifecycleService = Depends(get_ontology_service),
+    principal: AskDataPrincipal = Depends(get_principal),
+):
+    _require_admin(principal)
+    job = service.get_generation_job()
+    return {
+        "status": "succeeded",
+        "data": _hydrate_job_payload(service, job),
+    }
+
+
+@router.get("/draft/generation-jobs/{job_id}")
+def get_generation_job(
+    job_id: str,
+    service: OntologyLifecycleService = Depends(get_ontology_service),
+    principal: AskDataPrincipal = Depends(get_principal),
+):
+    _require_admin(principal)
+    job = service.get_generation_job(job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "ONTOLOGY_JOB_NOT_FOUND", "message": "未找到对应的本体生成任务。"},
+        )
+    return {
+        "status": "succeeded",
+        "data": _hydrate_job_payload(service, job),
+    }
 
 
 @router.get("/draft/source-manifest")

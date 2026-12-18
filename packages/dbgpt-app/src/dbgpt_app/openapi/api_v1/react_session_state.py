@@ -12,6 +12,8 @@ import json
 import mimetypes
 import os
 import re
+import shutil
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -24,6 +26,10 @@ STATE_VERSION = 1
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 MAX_ATTACHMENTS = MAX_CHAT_UPLOAD_FILES
 MAX_ARTIFACTS = 60
+MAX_ASK_DATA_DATASETS = 20
+ASK_DATA_CSV_TTL_DAYS = 7
+_ASK_DATA_CLEANUP_INTERVAL_SECONDS = 6 * 3600
+_LAST_ASK_DATA_CLEANUP_AT = 0.0
 MAX_RECENT_MESSAGES = 8
 
 
@@ -55,6 +61,7 @@ def _default_state(conv_id: str) -> Dict[str, Any]:
         "referenced_skills": [],
         "attachments": [],
         "artifacts": [],
+        "ask_data_datasets": [],
         "workflow_state": {},
         "pending_user_input": None,
         "checkpoint": {},
@@ -71,7 +78,7 @@ def _normalize_state(conv_id: str, state: Dict[str, Any]) -> Dict[str, Any]:
         normalized.update(state)
     normalized["version"] = STATE_VERSION
     normalized["session_id"] = conv_id
-    for key in ("referenced_skills", "attachments", "artifacts"):
+    for key in ("referenced_skills", "attachments", "artifacts", "ask_data_datasets"):
         if not isinstance(normalized.get(key), list):
             normalized[key] = []
     if not isinstance(normalized.get("workflow_state"), dict):
@@ -468,6 +475,59 @@ def _append_artifacts(state: Dict[str, Any], artifacts: List[Dict[str, Any]]) ->
         )
         by_key[key] = artifact
     state["artifacts"] = list(by_key.values())[-MAX_ARTIFACTS:]
+
+
+def get_existing_ask_data_datasets(state: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Return persisted AskData dataset descriptors whose CSV files still exist on disk."""
+    if not isinstance(state, dict):
+        return []
+    existing: List[Dict[str, Any]] = []
+    for item in state.get("ask_data_datasets") or []:
+        if not isinstance(item, dict):
+            continue
+        file_path = str(item.get("file_path") or "").strip()
+        if not file_path or not os.path.isfile(file_path):
+            continue
+        existing.append({**item, "exists": True})
+    return existing
+
+
+def _merge_ask_data_datasets(
+    state: Dict[str, Any], datasets: List[Dict[str, Any]]
+) -> None:
+    if not isinstance(state, dict):
+        return
+    current = [
+        item for item in (state.get("ask_data_datasets") or []) if isinstance(item, dict)
+    ]
+    ordered: List[Dict[str, Any]] = []
+    seen_index: Dict[str, int] = {}
+    for item in current + [d for d in (datasets or []) if isinstance(d, dict)]:
+        key = str(item.get("file_path") or item.get("dataset_id") or "")
+        if not key:
+            continue
+        if key in seen_index:
+            ordered[seen_index[key]] = dict(item)
+        else:
+            seen_index[key] = len(ordered)
+            ordered.append(dict(item))
+
+    evicted = ordered[:-MAX_ASK_DATA_DATASETS] if len(ordered) > MAX_ASK_DATA_DATASETS else []
+    kept = ordered[-MAX_ASK_DATA_DATASETS:]
+    state["ask_data_datasets"] = kept
+
+    if evicted:
+        try:
+            tmp_root = Path(resolve_root_path("pilot/tmp") or "pilot/tmp").expanduser().resolve()
+            for item in evicted:
+                raw_path = str(item.get("file_path") or "").strip()
+                if not raw_path:
+                    continue
+                target = Path(raw_path).expanduser().resolve()
+                if target.is_file() and str(target).startswith(str(tmp_root) + os.sep):
+                    target.unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 def is_skill_reference_request(text: str) -> bool:
@@ -945,6 +1005,36 @@ def render_react_session_context(
             if target:
                 lines.append(f"- {item.get('type') or 'file'}: {target}")
 
+    ask_data_datasets = get_existing_ask_data_datasets(state)
+    if ask_data_datasets:
+        lines.append("### Available AskData Datasets")
+        for item in ask_data_datasets[-8:]:
+            raw_cols = item.get("columns") or []
+            col_names = [
+                str(c.get("key") if isinstance(c, dict) else c)
+                for c in raw_cols
+                if (isinstance(c, dict) and c.get("key")) or isinstance(c, str)
+            ]
+            size_bytes = int(item.get("size_bytes") or 0)
+            large_hint = (
+                " [large CSV: use usecols/chunksize]"
+                if size_bytes > 5 * 1024 * 1024
+                else ""
+            )
+            lines.append(
+                f"- [{item.get('dataset_id')}] scene={item.get('scene_name') or item.get('scene_id')} "
+                f"| rows={item.get('row_count')} | truncated={bool(item.get('truncated'))} "
+                f"| path={item.get('file_path')}{large_hint}"
+            )
+            if item.get("question"):
+                lines.append(f"  question: {_truncate(str(item['question']), 160)}")
+            if col_names:
+                lines.append(f"  columns: {', '.join(col_names[:25])}")
+            if item.get("data_caliber_summary"):
+                lines.append(
+                    f"  caliber: {_truncate(str(item['data_caliber_summary']), 260)}"
+                )
+
     active_task = state.get("active_task") if isinstance(state, dict) else None
     if (
         (
@@ -1081,6 +1171,8 @@ def update_react_session_after_turn(
             }
         )
     _append_artifacts(state, artifacts)
+    if isinstance(react_state, dict) and react_state.get("ask_data_datasets"):
+        _merge_ask_data_datasets(state, react_state.get("ask_data_datasets") or [])
 
     state["workflow_state"] = {
         **(state.get("workflow_state") or {}),
@@ -1099,3 +1191,65 @@ def update_react_session_after_turn(
     }
     state["updated_at"] = _now_iso()
     return state
+
+
+def cleanup_expired_ask_data_datasets(
+    *, max_age_days: int = ASK_DATA_CSV_TTL_DAYS
+) -> int:
+    """Remove expired ask_data_*.csv files under pilot/tmp and prune empty session dirs."""
+    removed = 0
+    cutoff = time.time() - max(1, int(max_age_days)) * 86400
+    tmp_root = Path(resolve_root_path("pilot/tmp") or "pilot/tmp").expanduser().resolve()
+    if not tmp_root.is_dir():
+        return 0
+    for session_dir in list(tmp_root.iterdir()):
+        if not session_dir.is_dir():
+            continue
+        for csv_file in list(session_dir.glob("ask_data_*.csv")):
+            try:
+                if csv_file.is_file() and csv_file.stat().st_mtime < cutoff:
+                    csv_file.unlink(missing_ok=True)
+                    removed += 1
+            except Exception:
+                pass
+        try:
+            if not any(session_dir.iterdir()):
+                session_dir.rmdir()
+        except Exception:
+            pass
+    return removed
+
+
+def maybe_cleanup_expired_ask_data_datasets(
+    *, max_age_days: int = ASK_DATA_CSV_TTL_DAYS
+) -> int:
+    """Throttled periodic sweep of expired AskData CSV files (at most once every 6 hours)."""
+    global _LAST_ASK_DATA_CLEANUP_AT
+    now = time.monotonic()
+    if _LAST_ASK_DATA_CLEANUP_AT and (now - _LAST_ASK_DATA_CLEANUP_AT) < _ASK_DATA_CLEANUP_INTERVAL_SECONDS:
+        return 0
+    _LAST_ASK_DATA_CLEANUP_AT = now
+    try:
+        return cleanup_expired_ask_data_datasets(max_age_days=max_age_days)
+    except Exception:
+        return 0
+
+
+def cleanup_conversation_temp_files(conv_id: str) -> None:
+    """Delete session temp CSV directory and persisted react_agent_state JSON for a conversation."""
+    safe_cid = _safe_id(conv_id)
+    if not safe_cid or safe_cid in {".", ".."}:
+        return
+    try:
+        tmp_root = Path(resolve_root_path("pilot/tmp") or "pilot/tmp").expanduser().resolve()
+        target_dir = (tmp_root / safe_cid).resolve()
+        if target_dir.is_dir() and str(target_dir).startswith(str(tmp_root) + os.sep):
+            shutil.rmtree(target_dir, ignore_errors=True)
+    except Exception:
+        pass
+    try:
+        state_file = _state_path(conv_id)
+        if state_file.is_file():
+            state_file.unlink(missing_ok=True)
+    except Exception:
+        pass

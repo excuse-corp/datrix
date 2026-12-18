@@ -62,6 +62,9 @@ def make_code_interpreter(react_state: Dict[str, Any]):
             "Supports pandas, numpy, matplotlib, json, os, etc. "
             "Use this tool when you need to run Python code to process data, "
             "generate charts, or perform calculations. "
+            "When AskData CSV datasets exist in the session, ASK_DATA_FILES (dict) and "
+            "LATEST_ASK_DATA_FILE (str) are preloaded. Print concise summary tables, "
+            "metrics, and anomalies rather than entire large DataFrames. "
             'Parameters: {{"code": "python code string"}}'
         )
     )
@@ -80,7 +83,10 @@ def make_code_interpreter(react_state: Dict[str, Any]):
                 ensure_ascii=False,
             )
 
-        cid = react_state.get("conv_id") or "default"
+        import re as _re
+
+        raw_cid = str(react_state.get("conv_id") or "default")
+        cid = _re.sub(r"[^A-Za-z0-9_.-]", "_", raw_cid) or "default"
         work_dir = os.path.join(PILOT_PATH, "tmp", cid)
         os.makedirs(work_dir, exist_ok=True)
 
@@ -106,6 +112,26 @@ def make_code_interpreter(react_state: Dict[str, Any]):
         file_paths = react_state.get("file_paths") or ([fp] if fp else [])
         if file_paths:
             preamble_lines.append(f"FILE_PATHS = {json.dumps(file_paths)}")
+        ask_data_datasets = [
+            item
+            for item in (react_state.get("ask_data_datasets") or [])
+            if isinstance(item, dict)
+            and item.get("file_path")
+            and os.path.isfile(str(item["file_path"]))
+        ]
+        if ask_data_datasets:
+            ask_data_file_map = {
+                str(item.get("dataset_id") or f"dataset_{idx + 1}"): str(
+                    item["file_path"]
+                )
+                for idx, item in enumerate(ask_data_datasets)
+            }
+            preamble_lines.append(
+                f"ASK_DATA_FILES = {json.dumps(ask_data_file_map, ensure_ascii=False)}"
+            )
+            preamble_lines.append(
+                f"LATEST_ASK_DATA_FILE = {json.dumps(str(ask_data_datasets[-1]['file_path']), ensure_ascii=False)}"
+            )
         preamble = "\n".join(preamble_lines) + "\n"
         full_code = preamble + code
 
@@ -193,7 +219,7 @@ def make_code_interpreter(react_state: Dict[str, Any]):
         ]
         if output_text.strip():
             clean_output = output_text.strip()
-            max_out_len = 2000
+            max_out_len = 8000
             if len(clean_output) > max_out_len:
                 truncation_notice = (
                     f"\n\n... [Output truncated, length: {len(clean_output)} chars."

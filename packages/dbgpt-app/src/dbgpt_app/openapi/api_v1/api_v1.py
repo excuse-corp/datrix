@@ -670,7 +670,9 @@ async def model_types(controller: BaseModelController = Depends(get_model_contro
                 "text2sql_proxyllm",
             ]:
                 types.add(worker_name)
-        return Result.succ(list(types))
+        from dbgpt_serve.model.api.endpoints import order_llm_model_names
+
+        return Result.succ(order_llm_model_names(types))
 
     except Exception as e:
         return Result.failed(code="E000X", msg=f"controller model types error {e}")

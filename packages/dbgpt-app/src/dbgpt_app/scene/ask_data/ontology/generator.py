@@ -532,6 +532,103 @@ def _metric_candidates(
     return candidates
 
 
+def _clean_metric_cell(value: str) -> str:
+    return str(value or "").strip().strip("`").strip()
+
+
+def _normalize_metric_header(value: str) -> str:
+    return re.sub(r"[\s_`（）()：:]+", "", str(value or "")).lower()
+
+
+def declared_business_semantics_metrics(
+    business_semantics_md: str,
+) -> list[dict[str, str]]:
+    """Extract explicitly declared metrics from Markdown metric tables in business semantics.
+
+    Never scans ``data_dictionary_md``. Only tables under a heading mentioning
+    "指标" or tables whose headers explicitly declare a metric semantic key /
+    metric ID column are recognized.
+    """
+    text = str(business_semantics_md or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not text.strip():
+        return []
+
+    key_headers = {
+        "指标语义键",
+        "指标语义键semantickey",
+        "对比指标语义键",
+        "对比指标语义键semantickey",
+        "semantickey",
+        "语义键",
+        "指标id",
+        "指标标识",
+        "指标编码",
+    }
+    name_headers = {"业务名称", "指标名称", "名称"}
+    formula_headers = {"计算口径与公式", "计算公式", "计算口径", "口径", "公式", "聚合方式"}
+
+    lines = text.split("\n")
+    results: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    current_heading = ""
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        heading_match = re.match(r"^#{1,6}\s+(.+?)\s*$", line)
+        if heading_match:
+            current_heading = heading_match.group(1).strip()
+            idx += 1
+            continue
+        if not line.strip().startswith("|"):
+            idx += 1
+            continue
+        table_lines: list[str] = []
+        while idx < len(lines) and lines[idx].strip().startswith("|"):
+            table_lines.append(lines[idx].strip())
+            idx += 1
+        if len(table_lines) < 3:
+            continue
+        raw_headers = [cell.strip() for cell in table_lines[0].strip("|").split("|")]
+        sep_cells = [cell.strip() for cell in table_lines[1].strip("|").split("|")]
+        if not raw_headers or not all(
+            re.fullmatch(r":?-{3,}:?", cell) for cell in sep_cells
+        ):
+            continue
+        norm_headers = [_normalize_metric_header(h) for h in raw_headers]
+        key_idx = next(
+            (i for i, h in enumerate(norm_headers) if h in key_headers), None
+        )
+        name_idx = next(
+            (i for i, h in enumerate(norm_headers) if h in name_headers), None
+        )
+        has_formula_col = any(h in formula_headers for h in norm_headers)
+        is_metric_section = "指标" in current_heading
+        has_explicit_metric_key_header = key_idx is not None and (
+            "指标" in norm_headers[key_idx]
+            or "semantickey" in norm_headers[key_idx]
+            or is_metric_section
+        )
+        if not (
+            (has_explicit_metric_key_header and (name_idx is not None or has_formula_col))
+            or (is_metric_section and name_idx is not None and has_formula_col)
+        ):
+            continue
+        for row_line in table_lines[2:]:
+            cells = [cell.strip() for cell in row_line.strip("|").split("|")]
+            if len(cells) < len(raw_headers):
+                continue
+            sem_key = _clean_metric_cell(cells[key_idx]) if key_idx is not None else ""
+            name = _clean_metric_cell(cells[name_idx]) if name_idx is not None else ""
+            if not sem_key and not name:
+                continue
+            dedupe_key = (sem_key, name)
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+            results.append({"semantic_key": sem_key, "name": name})
+    return results
+
+
 def scene_semantic_keys_from_source(source: Any) -> set[str]:
     """Return semantic binding keys derived from Scene Markdown."""
     normalized = _normalize_source(source)
@@ -549,6 +646,11 @@ def scene_semantic_keys_from_source(source: Any) -> set[str]:
     if config is not None:
         keys.update(str(item.key) for item in config.dimensions if item.key)
         keys.update(str(item.key) for item in config.metrics if item.key)
+    for declared_metric in declared_business_semantics_metrics(
+        documents.get("business_semantics_md", "")
+    ):
+        if declared_metric.get("semantic_key"):
+            keys.add(declared_metric["semantic_key"])
     for row in field_rows:
         field = row.get("field") or row.get("name") or ""
         if not field:
@@ -848,5 +950,6 @@ def _clean_cell(value: str) -> str:
 
 __all__ = [
     "generate_ontology_markdown_from_scene_sources",
+    "declared_business_semantics_metrics",
     "scene_semantic_keys_from_source",
 ]

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .context import relevant_ontology_projection, render_main_agent_ontology_context
+from .context import OntologyStage, relevant_ontology_projection, render_main_agent_ontology_context
 from .schemas import OntologySnapshot
 
 
@@ -53,6 +53,7 @@ class OntologyAnalysisService:
         result_profiles: list[dict[str, Any]] | None = None,
         max_nodes: int = 16,
         retrieval_source: str | None = None,
+        stage: OntologyStage = "analyze",
     ) -> str:
         return render_main_agent_ontology_context(
             snapshot,
@@ -65,6 +66,7 @@ class OntologyAnalysisService:
             result_profiles=result_profiles,
             max_nodes=max_nodes,
             retrieval_source=retrieval_source,
+            stage=stage,
         )
 
 

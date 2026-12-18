@@ -5,7 +5,7 @@ import os
 import time
 from functools import cache
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.security.http import HTTPAuthorizationCredentials, HTTPBearer
@@ -415,14 +415,35 @@ async def _build_model_responses(
     return responses
 
 
+def order_llm_model_names(model_names: Iterable[str]) -> List[str]:
+    """Return deterministically sorted LLM names with the default model first."""
+    ordered = sorted(
+        {
+            name.strip()
+            for name in model_names
+            if isinstance(name, str) and name.strip()
+        }
+    )
+    if not ordered:
+        return []
+    persisted = _read_default_model_name()
+    configured = _configured_default_llm()
+    for candidate in (persisted, configured):
+        if candidate and candidate in ordered:
+            return [candidate] + [name for name in ordered if name != candidate]
+    return ordered
+
+
 def _resolve_default_model(responses: List[ModelResponse]) -> dict:
     persisted = _read_default_model_name()
     configured = _configured_default_llm()
-    healthy_llms = [
-        item.model_name
-        for item in responses
-        if item.worker_type == WorkerType.LLM.value and item.healthy
-    ]
+    healthy_llms = sorted(
+        {
+            item.model_name
+            for item in responses
+            if item.worker_type == WorkerType.LLM.value and item.healthy
+        }
+    )
     for candidate, source in ((persisted, "user"), (configured, "config")):
         if candidate and candidate in healthy_llms:
             return {

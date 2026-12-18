@@ -72,7 +72,7 @@ function SidebarPictureIcon({
 }
 
 function SideBar() {
-  const { isMenuExpand, setIsMenuExpand } = useContext(ChatContext);
+  const { isMenuExpand, setIsMenuExpand, resetModelToDefault } = useContext(ChatContext);
   const router = useRouter();
   const { pathname, query } = router;
   const activeDialogueId = Array.isArray(query.id) ? query.id[0] : query.id;
@@ -197,12 +197,13 @@ function SideBar() {
   const handleNewTask = useCallback(
     (e: React.MouseEvent<HTMLAnchorElement>) => {
       e.preventDefault();
+      resetModelToDefault();
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent(CHAT_NEW_TASK_EVENT));
       }
       void router.push('/');
     },
-    [router],
+    [resetModelToDefault, router],
   );
 
   const functions = useMemo(() => {

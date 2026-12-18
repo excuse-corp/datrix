@@ -6,12 +6,16 @@ from typing import Any, Dict, List, Optional
 from dbgpt.core import ModelMessage, ModelMessageRoleType, ModelRequest
 
 from .tools.ask_data import (
+    SAMPLE_ROWS_FOR_FINALIZATION,
+    SAMPLE_ROWS_FOR_FINALIZATION_WITH_CODE,
     _ASK_DATA_RESULT_ANALYSIS_GUIDANCE,
     _encode_main_agent_result,
+    compact_data_caliber,
 )
 
 _MAX_EVIDENCE_CHARS = 48_000
 _MAX_ONTOLOGY_CHARS = 12_000
+_STATUS_ONLY_ACTIONS = {"ask_data_stage", "todowrite"}
 
 
 def _completed_tool_evidence(
@@ -21,6 +25,8 @@ def _completed_tool_evidence(
     for step in history_steps:
         if step.get("status") not in {"done", "completed"}:
             continue
+        if step.get("action") in _STATUS_ONLY_ACTIONS:
+            continue
         outputs = []
         for output in step.get("outputs") or []:
             if not isinstance(output, dict):
@@ -28,7 +34,7 @@ def _completed_tool_evidence(
             content = output.get("content")
             if not isinstance(content, str) or not content:
                 continue
-            if output.get("output_type") in {"code", "image"}:
+            if output.get("output_type") in {"code", "image", "file"}:
                 continue
             if remaining <= 0:
                 break
@@ -95,8 +101,10 @@ def build_react_final_answer_request(
     answer_draft: Optional[str],
     history_steps: List[Dict[str, Any]],
     ask_data_evidence: Optional[List[Dict[str, Any]]] = None,
+    fallback_computed_stats: Optional[List[Dict[str, Any]]] = None,
     temperature: Optional[float] = None,
-    max_new_tokens: int = 8000,
+    max_new_tokens: int = 20000,
+    reasoning_effort: str = "xhigh",
 ) -> ModelRequest:
     """Create a streaming xhigh request from the completed task and evidence."""
     system_prompt = (
@@ -116,13 +124,40 @@ def build_react_final_answer_request(
         system_prompt += (
             " For business data questions, answer from ask_data_results and explain "
             "the data scope in plain language using data_caliber. Apply the matching "
-            "metric definitions, relationships, and analysis rules from "
-            "ontology_context_for_analysis. Treat query values as facts and Ontology "
-            "as interpretation rules. Report partial failures, warnings, and "
+            "business entities, entity relationships, alias alignments, metric definitions, "
+            "analysis rules, guardrails, anomaly checks, and cross-scene boundaries from "
+            "ontology_context_for_analysis. Treat query values and code outputs as facts "
+            "and Ontology as business translation & guardrail rules (never invent facts "
+            "outside the queried scope). Report partial failures, warnings, and "
             "truncation. Use code-combined results for cross-scene alignment and "
             "derived metrics. If alignment or a calculation is unavailable, explain "
             "the missing conditions and present available data separately. Never "
-            "infer that a missing value is zero."
+            "infer that a missing value is zero. "
+            "When completed_tool_evidence (such as code_interpreter outputs) or "
+            "computed_summary_stats provides calculated totals, breakdowns, rankings, "
+            "or anomaly checks, treat those calculated numbers as authoritative facts "
+            "and do NOT re-sum or manually re-verify individual rows in your reasoning. "
+            "When only sample rows are included for a large dataset, base your "
+            "quantitative conclusions on the computed indicators and highlight key "
+            "examples rather than attempting manual arithmetic over omitted rows. "
+            "If a scene is marked truncated=true, clearly note that detail rows were "
+            "truncated and never present truncated-sample sums as full totals."
+        )
+        call_ids = {result["call_id"] for result in ask_data_evidence if result.get("call_id")}
+        other_steps = [
+            step
+            for step in history_steps
+            if step.get("ask_data_call_id") not in call_ids
+            and step.get("action") not in _STATUS_ONLY_ACTIONS
+            and step.get("action") != "ask_data_query"
+        ]
+        other_evidence = _completed_tool_evidence(
+            other_steps, _MAX_EVIDENCE_CHARS // 2
+        )
+        has_computed_evidence = bool(fallback_computed_stats) or any(
+            step.get("action") in {"code_interpreter", "execute_analysis"}
+            and step.get("status") in {"done", "completed"}
+            for step in other_steps
         )
         per_query_chars = max(
             4096, (_MAX_EVIDENCE_CHARS // 2) // len(ask_data_evidence)
@@ -147,18 +182,89 @@ def build_react_final_answer_request(
         task_payload["analysis_guidance_for_final_answer"] = (
             _ASK_DATA_RESULT_ANALYSIS_GUIDANCE
         )
+        sample_limit = (
+            SAMPLE_ROWS_FOR_FINALIZATION_WITH_CODE
+            if has_computed_evidence
+            else SAMPLE_ROWS_FOR_FINALIZATION
+        )
+        # Prefer keeping full scene business rules on the last non-empty query per scene_id
+        # (e.g. when an earlier query returned 0 rows and a retry returned actual data).
+        non_empty_scene_ids = {
+            str(sc.get("scene_id") or "")
+            for res in ask_data_evidence
+            for sc in (res.get("scenes") or [])
+            if isinstance(sc, dict)
+            and sc.get("scene_id")
+            and int(sc.get("row_count") or len(sc.get("rows") or [])) > 0
+        }
+        seen_scene_rules: set[str] = set()
         for result in ask_data_evidence:
+            has_caliber = any(
+                isinstance(scene.get("data_caliber"), dict)
+                for scene in (result.get("scenes") or [])
+                if isinstance(scene, dict)
+            )
+            skip_keys = {
+                "ontology_context_for_analysis",
+                "_ontology_context_for_planning",
+                "analysis_guidance_for_final_answer",
+                "next_action",
+            }
+            if has_caliber:
+                skip_keys.add("answer")
             data = {
                 key: value
                 for key, value in result.items()
-                if key
-                not in {
-                    "ontology_context_for_analysis",
-                    "analysis_guidance_for_final_answer",
-                    "next_action",
-                }
+                if key not in skip_keys
             }
-            data["scenes"] = [dict(scene) for scene in result.get("scenes", [])]
+            cleaned_scenes = []
+            for raw_scene in result.get("scenes", []):
+                scene = {
+                    k: v
+                    for k, v in raw_scene.items()
+                    if k != "field_lineage"
+                }
+                scene_id = str(scene.get("scene_id") or "")
+                row_count = int(
+                    scene.get("row_count")
+                    if scene.get("row_count") is not None
+                    else len(scene.get("rows") or [])
+                )
+                omit_rules = False
+                if scene_id:
+                    if row_count == 0 and scene_id in non_empty_scene_ids:
+                        omit_rules = True
+                    elif scene_id in seen_scene_rules:
+                        omit_rules = True
+                    else:
+                        seen_scene_rules.add(scene_id)
+                if "data_caliber" in scene:
+                    scene["data_caliber"] = compact_data_caliber(
+                        scene.get("data_caliber"),
+                        omit_repeated_rules=omit_rules,
+                    )
+                if isinstance(scene.get("dataset_file"), dict):
+                    ds = scene["dataset_file"]
+                    scene["dataset_file"] = {
+                        "file_name": ds.get("file_name"),
+                        "row_count": ds.get("row_count"),
+                        "column_count": ds.get("column_count"),
+                    }
+                rows = scene.get("rows") or []
+                if (
+                    isinstance(rows, list)
+                    and len(rows) > sample_limit
+                    and (
+                        scene.get("dataset_file")
+                        or not scene.get("is_aggregated")
+                        or has_computed_evidence
+                    )
+                ):
+                    scene["rows"] = rows[:sample_limit]
+                    scene["rows_omitted"] = len(rows) - sample_limit
+                    scene["sample_only"] = True
+                cleaned_scenes.append(scene)
+            data["scenes"] = cleaned_scenes
             combined = data.get("combined") or {}
             if combined.get("mode") == "separate":
                 data.pop("combined")
@@ -169,16 +275,10 @@ def build_react_final_answer_request(
             task_payload["ask_data_results"].append(
                 json.loads(_encode_main_agent_result(data, per_query_chars // 4))
             )
-        call_ids = {result["call_id"] for result in ask_data_evidence}
-        other_steps = [
-            step
-            for step in history_steps
-            if step.get("ask_data_call_id") not in call_ids
-        ]
-        if answer_draft is not None:
-            task_payload["completed_tool_evidence"] = _completed_tool_evidence(
-                other_steps, _MAX_EVIDENCE_CHARS // 4
-            )
+        if other_evidence:
+            task_payload["completed_tool_evidence"] = other_evidence
+        if fallback_computed_stats:
+            task_payload["computed_summary_stats"] = fallback_computed_stats
     else:
         task_payload["completed_tool_evidence"] = _completed_tool_evidence(
             history_steps
@@ -195,5 +295,5 @@ def build_react_final_answer_request(
         stream=True,
         temperature=temperature,
         max_new_tokens=max_new_tokens,
-        reasoning_effort="xhigh",
+        reasoning_effort=reasoning_effort,
     )

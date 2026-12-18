@@ -1,9 +1,24 @@
 import { resetAuthExpiryHandling } from '@/utils/auth-session';
 import { LockOutlined, UserOutlined } from '@ant-design/icons';
-import { Button, Form, Input, message } from 'antd';
+import { Button, ConfigProvider, Form, Input, message, type ThemeConfig } from 'antd';
 import { useRouter } from 'next/router';
 import { useEffect, useState } from 'react';
 import './login.css';
+
+const loginInputTheme: ThemeConfig = {
+  components: {
+    Input: {
+      colorBgContainer: '#ffffff',
+      hoverBg: '#ffffff',
+      activeBg: '#ffffff',
+      colorBorder: '#d7e4df',
+      colorText: '#1b2b27',
+      colorTextPlaceholder: '#637971',
+      colorIcon: '#637971',
+      colorIconHover: '#1b2b27',
+    },
+  },
+};
 
 export default function LoginPage() {
   const router = useRouter();
@@ -68,31 +83,37 @@ export default function LoginPage() {
           <h2 className='dataman-login-title'>登录 Datrix</h2>
           <p className='dataman-login-subtitle'>数据查询与分析平台</p>
 
-          <Form layout='vertical' onFinish={loginLocal} requiredMark={false} className='dataman-login-form'>
-            <Form.Item
-              name='username'
-              rules={[{ required: true, message: '请输入用户名' }]}
-              style={{ marginBottom: 16 }}
-            >
-              <Input
-                size='large'
-                prefix={<UserOutlined style={{ color: '#9bb8ae' }} />}
-                placeholder='用户名'
-                autoComplete='username'
-              />
-            </Form.Item>
-            <Form.Item name='password' rules={[{ required: true, message: '请输入密码' }]} style={{ marginBottom: 20 }}>
-              <Input.Password
-                size='large'
-                prefix={<LockOutlined style={{ color: '#9bb8ae' }} />}
-                placeholder='密码'
-                autoComplete='current-password'
-              />
-            </Form.Item>
-            <Button block type='primary' htmlType='submit' loading={loading} className='dataman-login-submit'>
-              登录
-            </Button>
-          </Form>
+          <ConfigProvider theme={loginInputTheme}>
+            <Form layout='vertical' onFinish={loginLocal} requiredMark={false} className='dataman-login-form'>
+              <Form.Item
+                name='username'
+                rules={[{ required: true, message: '请输入用户名' }]}
+                style={{ marginBottom: 16 }}
+              >
+                <Input
+                  size='large'
+                  prefix={<UserOutlined style={{ color: '#9bb8ae' }} />}
+                  placeholder='用户名'
+                  autoComplete='username'
+                />
+              </Form.Item>
+              <Form.Item
+                name='password'
+                rules={[{ required: true, message: '请输入密码' }]}
+                style={{ marginBottom: 20 }}
+              >
+                <Input.Password
+                  size='large'
+                  prefix={<LockOutlined style={{ color: '#9bb8ae' }} />}
+                  placeholder='密码'
+                  autoComplete='current-password'
+                />
+              </Form.Item>
+              <Button block type='primary' htmlType='submit' loading={loading} className='dataman-login-submit'>
+                登录
+              </Button>
+            </Form>
+          </ConfigProvider>
         </div>
 
         <div className='dataman-login-footer'>© 2026 Datrix · Data intelligence through coordinated agents</div>

@@ -92,6 +92,7 @@ def build_scene_sql_context(
             "## SQL Contract",
             "Return one read-only SELECT statement for this single Scene.",
             "The SQL must query only the bound table or view below.",
+            "If the question spans multiple business domains or scenes, query only the part supported by this single Scene and ignore parts covered by other scenes.",
             "Do not add an artificial LIMIT unless the user explicitly asks for one.",
             "Do not return Markdown, explanation, comments, or multiple statements.",
             "",

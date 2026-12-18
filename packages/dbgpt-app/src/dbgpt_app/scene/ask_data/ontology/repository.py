@@ -119,6 +119,31 @@ class AskDataOntologyEventEntity(Model):
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
 
 
+class AskDataOntologySceneExtractionEntity(Model):
+    __tablename__ = "ask_data_ontology_scene_extraction"
+    __table_args__ = (
+        UniqueConstraint(
+            "scene_id",
+            "semantic_md_hash",
+            "extractor_version",
+            name="uq_ask_data_ontology_scene_extraction_key",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    scene_id = Column(String(128), nullable=False, index=True)
+    semantic_md_hash = Column(String(128), nullable=False, index=True)
+    extractor_version = Column(String(32), nullable=False, default="1")
+    snapshot_id = Column(String(128), nullable=False, default="")
+    model_name = Column(String(128), nullable=True)
+    extraction_json = Column(JSON, nullable=False)
+    warnings_json = Column(JSON, nullable=False, default=list)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(
+        DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow
+    )
+
+
 def create_ontology_tables(db_manager: DatabaseManager) -> None:
     db_manager.metadata.create_all(
         db_manager.engine,
@@ -128,6 +153,7 @@ def create_ontology_tables(db_manager: DatabaseManager) -> None:
             AskDataOntologySnapshotEntity.__table__,
             AskDataOntologyLayoutEntity.__table__,
             AskDataOntologyEventEntity.__table__,
+            AskDataOntologySceneExtractionEntity.__table__,
         ],
     )
 
@@ -141,6 +167,7 @@ class InMemoryOntologyRepository:
         self._active_revision: int | None = None
         self._layout: dict[int, dict[str, Any]] = {}
         self._events: list[dict[str, Any]] = []
+        self._scene_extractions: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._lock = RLock()
 
     def ensure(self, *, created_by: str) -> OntologyRevision:
@@ -300,6 +327,47 @@ class InMemoryOntologyRepository:
                 for event in self._events
                 if int(event.get("revision", -1)) == revision
             ]
+
+    def get_scene_extraction(
+        self,
+        *,
+        scene_id: str,
+        semantic_md_hash: str,
+        extractor_version: str = "1",
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            item = self._scene_extractions.get(
+                (scene_id, semantic_md_hash, extractor_version)
+            )
+            return dict(item) if item is not None else None
+
+    def save_scene_extraction(
+        self,
+        *,
+        scene_id: str,
+        semantic_md_hash: str,
+        extractor_version: str = "1",
+        snapshot_id: str = "",
+        model_name: str | None = None,
+        extraction: dict[str, Any],
+        warnings: list[str] | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            now = datetime.now(timezone.utc).isoformat()
+            record = {
+                "scene_id": scene_id,
+                "semantic_md_hash": semantic_md_hash,
+                "extractor_version": extractor_version,
+                "snapshot_id": snapshot_id,
+                "model_name": model_name,
+                "extraction": extraction,
+                "warnings": list(warnings or []),
+                "updated_at": now,
+            }
+            self._scene_extractions[(scene_id, semantic_md_hash, extractor_version)] = (
+                record
+            )
+            return dict(record)
 
     @staticmethod
     def _event_payload(event: dict[str, Any]) -> dict[str, Any]:
@@ -633,6 +701,90 @@ class SqlOntologyRepository:
                 .all()
             ]
 
+    def get_scene_extraction(
+        self,
+        *,
+        scene_id: str,
+        semantic_md_hash: str,
+        extractor_version: str = "1",
+    ) -> dict[str, Any] | None:
+        with self.db_manager.session(commit=False) as session:
+            entity = (
+                session.query(AskDataOntologySceneExtractionEntity)
+                .filter_by(
+                    scene_id=scene_id,
+                    semantic_md_hash=semantic_md_hash,
+                    extractor_version=extractor_version,
+                )
+                .first()
+            )
+            if entity is None:
+                return None
+            return {
+                "scene_id": entity.scene_id,
+                "semantic_md_hash": entity.semantic_md_hash,
+                "extractor_version": entity.extractor_version,
+                "snapshot_id": entity.snapshot_id,
+                "model_name": entity.model_name,
+                "extraction": entity.extraction_json,
+                "warnings": list(entity.warnings_json or []),
+                "updated_at": entity.updated_at.isoformat()
+                if entity.updated_at
+                else None,
+            }
+
+    def save_scene_extraction(
+        self,
+        *,
+        scene_id: str,
+        semantic_md_hash: str,
+        extractor_version: str = "1",
+        snapshot_id: str = "",
+        model_name: str | None = None,
+        extraction: dict[str, Any],
+        warnings: list[str] | None = None,
+    ) -> dict[str, Any]:
+        with self.db_manager.session() as session:
+            entity = (
+                session.query(AskDataOntologySceneExtractionEntity)
+                .filter_by(
+                    scene_id=scene_id,
+                    semantic_md_hash=semantic_md_hash,
+                    extractor_version=extractor_version,
+                )
+                .first()
+            )
+            if entity is None:
+                entity = AskDataOntologySceneExtractionEntity(
+                    scene_id=scene_id,
+                    semantic_md_hash=semantic_md_hash,
+                    extractor_version=extractor_version,
+                    snapshot_id=snapshot_id,
+                    model_name=model_name,
+                    extraction_json=extraction,
+                    warnings_json=list(warnings or []),
+                )
+                session.add(entity)
+                session.flush()
+            else:
+                entity.snapshot_id = snapshot_id
+                entity.model_name = model_name
+                entity.extraction_json = extraction
+                entity.warnings_json = list(warnings or [])
+                entity.updated_at = datetime.utcnow()
+            return {
+                "scene_id": entity.scene_id,
+                "semantic_md_hash": entity.semantic_md_hash,
+                "extractor_version": entity.extractor_version,
+                "snapshot_id": entity.snapshot_id,
+                "model_name": entity.model_name,
+                "extraction": entity.extraction_json,
+                "warnings": list(entity.warnings_json or []),
+                "updated_at": entity.updated_at.isoformat()
+                if entity.updated_at
+                else None,
+            }
+
     @staticmethod
     def _revision(entity: AskDataOntologyRevisionEntity) -> OntologyRevision:
         return OntologyRevision(
@@ -689,6 +841,7 @@ class SqlOntologyRepository:
 __all__ = [
     "AskDataOntologyEntity",
     "AskDataOntologyEventEntity",
+    "AskDataOntologySceneExtractionEntity",
     "AskDataOntologyLayoutEntity",
     "AskDataOntologyRevisionEntity",
     "AskDataOntologySnapshotEntity",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from typing import Any
 
 from .schemas import (
     OntologyCompilation,
@@ -153,6 +154,58 @@ def _split_row(line: str) -> list[str]:
     return [item.strip() for item in line.strip().strip("|").split("|")]
 
 
+_RULE_SCOPE_SUFFIX_RE = re.compile(
+    r"[（(]\s*(?:适用实体|适用指标)[^）)]*[）)]\s*$"
+)
+_RULE_TYPE_ALIASES = {
+    "calculation_hygiene": "calculation_hygiene",
+    "计算避坑": "calculation_hygiene",
+    "计算护栏": "calculation_hygiene",
+    "计算禁忌": "calculation_hygiene",
+    "caliber_guardrail": "caliber_guardrail",
+    "口径护栏": "caliber_guardrail",
+    "口径防错": "caliber_guardrail",
+    "anomaly_check": "anomaly_check",
+    "异常核查": "anomaly_check",
+    "异常判定": "anomaly_check",
+    "cross_scene_boundary": "cross_scene_boundary",
+    "跨场景边界": "cross_scene_boundary",
+    "跨场景约束": "cross_scene_boundary",
+}
+
+
+def extract_analysis_rule_scope(text: str) -> tuple[str, list[str], list[str]]:
+    """Extract structured applies_to_entities / applies_to_metrics from trailing scope suffix."""
+    raw = str(text or "").strip()
+    match = _RULE_SCOPE_SUFFIX_RE.search(raw)
+    if not match:
+        return raw, [], []
+    cleaned = raw[: match.start()].strip()
+    suffix_body = match.group(0).strip()[1:-1]
+    entities: list[str] = []
+    metrics: list[str] = []
+    for segment in re.split(r"[;；]", suffix_body):
+        seg = segment.strip()
+        if not seg:
+            continue
+        if seg.startswith("适用实体"):
+            value = re.split(r"[：:]", seg, maxsplit=1)[1] if re.search(r"[：:]", seg) else ""
+            entities.extend(
+                item.strip()
+                for item in re.split(r"[,，、\s]+", value)
+                if item.strip()
+            )
+        elif seg.startswith("适用指标"):
+            value = re.split(r"[：:]", seg, maxsplit=1)[1] if re.search(r"[：:]", seg) else ""
+            metrics.extend(
+                item.strip()
+                for item in re.split(r"[,，、\s]+", value)
+                if item.strip()
+            )
+    return cleaned or raw, entities, metrics
+
+
+
 class OntologyMarkdownParser:
     """The Markdown document is readable by people and deterministic for services."""
 
@@ -291,6 +344,11 @@ class OntologyMarkdownParser:
                         "analysis_role": cell(row, "业务分析角色", "分析角色"),
                         "source_scenes": self._aliases(cell(row, "来源场景", "场景")),
                         "evidence": cell(row, "证据"),
+                        **(
+                            {"bound_fields": self._bound_fields(bound_fields_raw)}
+                            if (bound_fields_raw := cell(row, "映射字段", "物理字段", "绑定字段"))
+                            else {}
+                        ),
                     },
                 ),
                 line,
@@ -565,20 +623,26 @@ class OntologyMarkdownParser:
             allowed_analyses = self._aliases(cell(row, "允许分析"))
             forbidden_inferences = self._aliases(cell(row, "禁止推断"))
             evidence = cell(row, "证据")
+            path_data = {
+                "status": status,
+                "relation_type": cell(row, "关系类型"),
+                "scenes": scenes,
+                "entities": self._aliases(cell(row, "关联实体", "实体")),
+                "join_keys": join_keys,
+                "mapping_source": mapping_source,
+                "left_time_basis": left_time_basis,
+                "right_time_basis": right_time_basis,
+                "time_alignment_conditions": time_conditions,
+                "grain_alignment": grain_alignment,
+                "allowed_analyses": allowed_analyses,
+                "forbidden_inferences": forbidden_inferences,
+                "caveats": self._aliases(cell(row, "注意事项", "说明")),
+                "evidence": evidence,
+            }
             if status == "confirmed":
-                required = {
-                    "恰好两个不同的涉及场景": len(set(scenes)) == 2,
-                    "关系类型": bool(cell(row, "关系类型")),
-                    "关联键": bool(join_keys),
-                    "映射依据": bool(mapping_source),
-                    "左右时间依据": bool(left_time_basis and right_time_basis),
-                    "时间对齐条件": bool(time_conditions),
-                    "粒度对齐条件": bool(grain_alignment),
-                    "允许分析": bool(allowed_analyses),
-                    "禁止推断": bool(forbidden_inferences),
-                    "证据": bool(evidence),
-                }
-                missing = [name for name, present in required.items() if not present]
+                missing = missing_bridge_contract_fields(
+                    "node", "analysis_path", path_data
+                )
                 if missing:
                     issues.append(
                         OntologyValidationIssue(
@@ -597,22 +661,7 @@ class OntologyMarkdownParser:
                     type="analysis_path",
                     name=topic,
                     description=cell(row, "推荐分析方式", "推荐分析"),
-                    data={
-                        "status": status,
-                        "relation_type": cell(row, "关系类型"),
-                        "scenes": scenes,
-                        "entities": self._aliases(cell(row, "关联实体", "实体")),
-                        "join_keys": join_keys,
-                        "mapping_source": mapping_source,
-                        "left_time_basis": left_time_basis,
-                        "right_time_basis": right_time_basis,
-                        "time_alignment_conditions": time_conditions,
-                        "grain_alignment": grain_alignment,
-                        "allowed_analyses": allowed_analyses,
-                        "forbidden_inferences": forbidden_inferences,
-                        "caveats": self._aliases(cell(row, "注意事项", "说明")),
-                        "evidence": evidence,
-                    },
+                    data=path_data,
                 ),
                 line,
             )
@@ -657,24 +706,28 @@ class OntologyMarkdownParser:
                         path=identifier,
                     )
                 )
-            bridge_contract = {
-                "业务实体": bool(cell(row, "业务实体", "实体")),
-                "关系类型": bool(cell(row, "关系类型")),
-                "关联键": bool(business_key),
-                "映射依据": bool(cell(row, "映射依据")),
-                "左右时间依据": bool(
-                    cell(row, "左侧时间依据") and cell(row, "右侧时间依据")
+            edge_data = {
+                "status": status,
+                "scenes": [left, right],
+                "entity": cell(row, "业务实体", "实体"),
+                "business_key": business_key,
+                "grain": grain,
+                "relation_type": cell(row, "关系类型"),
+                "mapping_source": cell(row, "映射依据"),
+                "left_time_basis": cell(row, "左侧时间依据"),
+                "right_time_basis": cell(row, "右侧时间依据"),
+                "time_alignment_conditions": self._aliases(
+                    cell(row, "时间对齐条件")
                 ),
-                "时间对齐条件": bool(cell(row, "时间对齐条件")),
-                "粒度对齐条件": bool(cell(row, "粒度对齐条件")),
-                "允许分析": bool(cell(row, "允许分析")),
-                "禁止推断": bool(cell(row, "禁止推断")),
-                "证据": bool(cell(row, "证据")),
+                "grain_alignment": self._aliases(cell(row, "粒度对齐条件")),
+                "allowed_analyses": self._aliases(cell(row, "允许分析")),
+                "forbidden_inferences": self._aliases(cell(row, "禁止推断")),
+                "evidence": cell(row, "证据"),
             }
             if status == "confirmed":
-                missing = [
-                    name for name, present in bridge_contract.items() if not present
-                ]
+                missing = missing_bridge_contract_fields(
+                    "edge", "cross_scene_join", edge_data
+                )
                 if missing:
                     issues.append(
                         OntologyValidationIssue(
@@ -698,24 +751,7 @@ class OntologyMarkdownParser:
                     target=right,
                     type="cross_scene_join",
                     name="跨场景关联",
-                    data={
-                        "status": status,
-                        "scenes": [left, right],
-                        "entity": cell(row, "业务实体", "实体"),
-                        "business_key": business_key,
-                        "grain": grain,
-                        "relation_type": cell(row, "关系类型"),
-                        "mapping_source": cell(row, "映射依据"),
-                        "left_time_basis": cell(row, "左侧时间依据"),
-                        "right_time_basis": cell(row, "右侧时间依据"),
-                        "time_alignment_conditions": self._aliases(
-                            cell(row, "时间对齐条件")
-                        ),
-                        "grain_alignment": self._aliases(cell(row, "粒度对齐条件")),
-                        "allowed_analyses": self._aliases(cell(row, "允许分析")),
-                        "forbidden_inferences": self._aliases(cell(row, "禁止推断")),
-                        "evidence": cell(row, "证据"),
-                    },
+                    data=edge_data,
                 ),
                 line,
             )
@@ -732,16 +768,65 @@ class OntologyMarkdownParser:
                 line,
             )
 
-        for number, (text, line) in enumerate(analysis_rules, start=1):
-            rule_id = f"analysis_rule_{number}"
-            trigger, guidance = self._split_rule(text)
+        rule_counter = 0
+        for row, line in tables.get("查询结果分析规则", []):
+            rule_counter += 1
+            trigger = cell(row, "触发条件", "条件", "场景")
+            guidance_raw = cell(row, "分析指导", "指导", "说明", "处理规则")
+            cleaned_guidance, parsed_entities, parsed_metrics = extract_analysis_rule_scope(
+                guidance_raw
+            )
+            applies_entities = self._aliases(cell(row, "适用实体")) or parsed_entities
+            applies_metrics = self._aliases(cell(row, "适用指标")) or parsed_metrics
+            trigger_keywords = self._aliases(cell(row, "触发词", "触发关键词", "关键词"))
+            rule_type_raw = cell(row, "类型", "规则类型")
+            rule_type = _RULE_TYPE_ALIASES.get(rule_type_raw.lower(), _RULE_TYPE_ALIASES.get(rule_type_raw, ""))
+            rule_id = cell(row, "ID") or f"analysis_rule_{rule_counter}"
+            rule_data: dict[str, object] = {
+                "trigger": trigger,
+                "guidance": cleaned_guidance or guidance_raw or trigger,
+            }
+            if applies_entities:
+                rule_data["applies_to_entities"] = applies_entities
+            if applies_metrics:
+                rule_data["applies_to_metrics"] = applies_metrics
+            if trigger_keywords:
+                rule_data["trigger_keywords"] = trigger_keywords
+            if rule_type:
+                rule_data["rule_type"] = rule_type
             add_node(
                 OntologyNode(
                     id=rule_id,
                     type="analysis_rule",
-                    name=trigger or f"查询结果分析规则 {number}",
-                    description=guidance or text,
-                    data={"trigger": trigger, "guidance": guidance or text},
+                    name=trigger or f"查询结果分析规则 {rule_counter}",
+                    description=cleaned_guidance or guidance_raw or trigger,
+                    data=rule_data,
+                ),
+                line,
+            )
+
+        for text, line in analysis_rules:
+            rule_counter += 1
+            rule_id = f"analysis_rule_{rule_counter}"
+            trigger, guidance_raw = self._split_rule(text)
+            cleaned_guidance, applies_entities, applies_metrics = extract_analysis_rule_scope(
+                guidance_raw or text
+            )
+            rule_data = {
+                "trigger": trigger,
+                "guidance": cleaned_guidance or guidance_raw or text,
+            }
+            if applies_entities:
+                rule_data["applies_to_entities"] = applies_entities
+            if applies_metrics:
+                rule_data["applies_to_metrics"] = applies_metrics
+            add_node(
+                OntologyNode(
+                    id=rule_id,
+                    type="analysis_rule",
+                    name=trigger or f"查询结果分析规则 {rule_counter}",
+                    description=cleaned_guidance or guidance_raw or text,
+                    data=rule_data,
                 ),
                 line,
             )
@@ -855,6 +940,17 @@ class OntologyMarkdownParser:
         return [item.strip() for item in re.split(r"[,，、\n]", value) if item.strip()]
 
     @staticmethod
+    def _bound_fields(value: str) -> list[str]:
+        fields: list[str] = []
+        seen: set[str] = set()
+        for item in re.split(r"[,，、;；\n]+", value):
+            cleaned = item.strip().strip("`").strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                fields.append(cleaned)
+        return fields
+
+    @staticmethod
     def _stable_id(value: str) -> str:
         text = re.sub(r"[^0-9A-Za-z_\u4e00-\u9fff]+", "_", str(value).strip())
         text = re.sub(r"_+", "_", text).strip("_").lower()
@@ -925,12 +1021,87 @@ def build_prompt_projection(graph: OntologyGraph) -> dict:
     }
 
 
+def missing_bridge_contract_fields(
+    target_type: str, object_type: str, data: dict[str, Any]
+) -> list[str]:
+    """Return missing required analysis-contract field labels for a cross-scene bridge.
+
+    - ``analysis_path`` nodes may cover 2+ distinct scenes:
+      * ``not_comparable`` expresses a negative boundary (no join/comparison),
+        so it requires >=2 distinct scenes, relation_type, forbidden_inferences,
+        and evidence without forcing join_keys or mapping_source.
+      * ``related_but_not_equivalent`` may describe same-caliber aggregate
+        comparisons without record-level join keys, so ``join_keys`` is optional
+        while ``mapping_source`` and alignment/boundary fields remain required.
+      * Other linking relation types require the full contract including
+        ``join_keys`` and ``mapping_source``.
+    - ``cross_scene_join`` edges always connect two distinct scene endpoints and
+      require the full pairwise join contract.
+    """
+    scenes = [
+        str(value).strip()
+        for value in (data.get("scenes") or [])
+        if str(value).strip()
+    ]
+    unique_scene_count = len(set(scenes))
+    relation_type = str(data.get("relation_type") or "").strip()
+
+    if object_type == "analysis_path":
+        if relation_type == "not_comparable":
+            required = {
+                "至少两个不同的涉及场景": unique_scene_count >= 2,
+                "关系类型": bool(relation_type),
+                "禁止推断": bool(data.get("forbidden_inferences")),
+                "证据": bool(data.get("evidence")),
+            }
+        else:
+            required = {
+                "至少两个不同的涉及场景": unique_scene_count >= 2,
+                "关系类型": bool(relation_type),
+                **(
+                    {}
+                    if relation_type == "related_but_not_equivalent"
+                    else {"关联键": bool(data.get("join_keys"))}
+                ),
+                "映射依据": bool(data.get("mapping_source")),
+                "左右时间依据": bool(
+                    data.get("left_time_basis") and data.get("right_time_basis")
+                ),
+                "时间对齐条件": bool(data.get("time_alignment_conditions")),
+                "粒度对齐条件": bool(data.get("grain_alignment")),
+                "允许分析": bool(data.get("allowed_analyses")),
+                "禁止推断": bool(data.get("forbidden_inferences")),
+                "证据": bool(data.get("evidence")),
+            }
+    elif target_type == "edge" and object_type == "cross_scene_join":
+        required = {
+            "恰好两个不同的涉及场景": unique_scene_count == 2,
+            "业务实体": bool(data.get("entity")),
+            "关系类型": bool(relation_type),
+            "关联键": bool(data.get("business_key")),
+            "映射依据": bool(data.get("mapping_source")),
+            "左右时间依据": bool(
+                data.get("left_time_basis") and data.get("right_time_basis")
+            ),
+            "时间对齐条件": bool(data.get("time_alignment_conditions")),
+            "粒度对齐条件": bool(data.get("grain_alignment")),
+            "允许分析": bool(data.get("allowed_analyses")),
+            "禁止推断": bool(data.get("forbidden_inferences")),
+            "证据": bool(data.get("evidence")),
+        }
+    else:
+        return []
+    return [label for label, present in required.items() if not present]
+
+
 __all__ = [
     "DEFAULT_ONTOLOGY_MARKDOWN",
     "LEGACY_DEFAULT_ONTOLOGY_MARKDOWN",
     "OntologyMarkdownError",
     "OntologyMarkdownParser",
     "build_prompt_projection",
+    "extract_analysis_rule_scope",
     "is_legacy_default_ontology",
+    "missing_bridge_contract_fields",
     "with_managed_frontmatter",
 ]

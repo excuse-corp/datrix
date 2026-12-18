@@ -533,6 +533,13 @@ class SqlSceneRepository:
                 raise SceneRepositoryError("SCENE_NOT_FOUND")
             entity.status = SceneStatus.INACTIVE.value
             entity.soft_deleted_at = datetime.now(timezone.utc)
+            from .sql_entities import AskDataSnapshotEntity
+
+            (
+                session.query(AskDataSnapshotEntity)
+                .filter_by(scene_id=scene_id, status="active")
+                .update({"status": "ready"})
+            )
             return self._scene(entity)
 
     @staticmethod

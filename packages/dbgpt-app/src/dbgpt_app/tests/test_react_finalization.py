@@ -36,6 +36,7 @@ def test_final_answer_request_uses_xhigh_stream_and_completed_evidence():
     payload = json.loads(request.messages[-1].content)
     assert request.reasoning_effort == "xhigh"
     assert request.stream is True
+    assert request.max_new_tokens == 20000
     assert payload["user_request"] == "项目情况如何？"
     assert payload["answer_draft"] == "找到一个项目。"
     assert payload["completed_tool_evidence"] == [
@@ -150,3 +151,35 @@ async def test_resolve_llm_model_name_uses_first_available_model_as_fallback():
             return [SimpleNamespace(model="fallback")]
 
     assert await _resolve_llm_model_name(FakeLLMClient(), None) == "fallback"
+
+
+def test_react_stream_impl_does_not_shadow_nonlocal_variables():
+    import ast
+    from pathlib import Path
+    import dbgpt_app.openapi.api_v1.agentic_data_api as api_mod
+
+    tree = ast.parse(Path(api_mod.__file__).read_text(encoding="utf-8"))
+    target_fn = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncFunctionDef)
+        and node.name == "_react_agent_stream_impl"
+    )
+    nonlocals = {
+        name
+        for sub in ast.walk(target_fn)
+        if isinstance(sub, ast.Nonlocal)
+        for name in sub.names
+    }
+    assert "step" in nonlocals
+
+    shadowing_hits = []
+    for sub in ast.walk(target_fn):
+        if isinstance(sub, (ast.For, ast.AsyncFor)):
+            for target in ast.walk(sub.target):
+                if isinstance(target, ast.Name) and target.id in nonlocals:
+                    shadowing_hits.append((sub.lineno, target.id))
+        elif isinstance(sub, ast.ExceptHandler) and sub.name in nonlocals:
+            shadowing_hits.append((sub.lineno, sub.name))
+
+    assert shadowing_hits == []

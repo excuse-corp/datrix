@@ -402,3 +402,74 @@ async def test_ask_data_query_different_question_executes_again(monkeypatch):
     await tool.async_execute(question="人工智能部门付款阶段有哪些项目")
 
     assert calls["execute"] == 2
+
+
+def test_ask_data_tool_schema_guides_single_call_multi_scene_parallel_query():
+    from dbgpt_app.scene.ask_data.agents.context import build_scene_sql_context
+
+    ask_data_query, _ = make_ask_data_tools(
+        {},
+        _noop_stream_callback,
+        AskDataPrincipal(user_id="user-1"),
+    )
+    tool = getattr(ask_data_query, "_tool")
+    assert "并行" in tool.description
+    assert "单次调用" in tool.description
+    assert "并行" in tool.args["question"].description
+
+    snapshot = build_test_snapshot("awards", "r1")
+    sql_ctx = build_scene_sql_context(
+        snapshot,
+        "经济学院科研获奖、著作、社会服务和科研机构综合情况",
+        dialect="postgresql",
+    )
+    assert "ignore parts covered by other scenes" in sql_ctx
+
+
+@pytest.mark.asyncio
+async def test_build_scene_sqls_executes_multiple_scenes_in_parallel(monkeypatch):
+    import asyncio
+
+    snapshot_service = InMemorySnapshotService()
+    for sid in ("awards", "books", "services"):
+        snap = build_test_snapshot(sid, "r1")
+        snapshot_service.save_ready(snap)
+        snapshot_service.activate(snap.snapshot_id)
+    monkeypatch.setattr(scenes, "_snapshot_service", snapshot_service)
+
+    class ConcurrentSQLAgent:
+        def __init__(self):
+            self.active = 0
+            self.max_active = 0
+
+        async def build_sql(self, snapshot, question, **_kwargs):
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+            try:
+                await asyncio.sleep(0.02)
+                return f"SELECT 1 -- {snapshot.scene_id}: {question}"
+            finally:
+                self.active -= 1
+
+    plan = SimpleNamespace(
+        action="execute",
+        tasks=[
+            SimpleNamespace(
+                task_id=f"route_{sid}",
+                scene_id=sid,
+                question="经济学院科研情况",
+            )
+            for sid in ("awards", "books", "services")
+        ],
+    )
+    sql_agent = ConcurrentSQLAgent()
+    sql_by_task = await ask_data_tools._build_scene_sqls(
+        plan,
+        sql_agent,
+        stream_callback=_noop_stream_callback,
+        call_id="call-multi",
+        max_parallel_scene_agents=5,
+    )
+
+    assert sql_agent.max_active >= 2
+    assert set(sql_by_task) == {"route_awards", "route_books", "route_services"}

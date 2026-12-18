@@ -2,7 +2,14 @@
 
 from .ast_validator import QueryAstValidator, QuerySafetyError
 from .compiler import CompiledQuery, QuerySpecCompiler
-from .executor import SafeSceneQueryExecutor
+from .executor import (
+    DEFAULT_DETAIL_ROW_BLOCK_THRESHOLD,
+    DEFAULT_SQL_HARD_ROW_LIMIT,
+    DEFAULT_SQL_STATEMENT_TIMEOUT_SECONDS,
+    QueryTimeoutError,
+    QueryTooBroadError,
+    SafeSceneQueryExecutor,
+)
 from .query_spec import (
     FieldLineage,
     OrderBy,
@@ -27,6 +34,11 @@ __all__ = [
     "QuerySpecIssue",
     "QuerySpecValidationError",
     "QuerySpecValidator",
+    "DEFAULT_DETAIL_ROW_BLOCK_THRESHOLD",
+    "DEFAULT_SQL_HARD_ROW_LIMIT",
+    "DEFAULT_SQL_STATEMENT_TIMEOUT_SECONDS",
+    "QueryTimeoutError",
+    "QueryTooBroadError",
     "SafeSceneQueryExecutor",
     "SceneResult",
     "TimeRange",

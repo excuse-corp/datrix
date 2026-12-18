@@ -13,11 +13,15 @@ import re
 from collections.abc import Awaitable, Callable
 from time import monotonic
 
-import sqlglot
 from pydantic import ValidationError
-from sqlglot import exp
 
 from ..query.ast_validator import QueryAstValidator
+from ..query.sql_matching import (
+    find_relaxable_filter_columns,
+    question_requests_exact_match,
+    relax_filter_equalities_sql,
+    snapshot_column_metadata,
+)
 from ..query.query_spec import QuerySpec
 from ..query.validator import QuerySpecValidator
 from ..schemas.snapshot import Snapshot
@@ -198,43 +202,7 @@ class SceneQueryAgent:
             len(sql),
             int((monotonic() - attempt_started) * 1000),
         )
-        narrow_columns = self._narrow_text_equality_columns(
-            sql,
-            snapshot,
-            question,
-            dialect=dialect,
-        )
-        if not narrow_columns:
-            return sql
-
-        retry_prompt = self._sql_matching_retry_prompt(prompt, narrow_columns)
-        attempt_started = monotonic()
-        try:
-            retry_sql = await self._generate_valid_sql(
-                retry_prompt,
-                snapshot,
-                dialect=dialect,
-            )
-        except Exception as exc:
-            logger.warning(
-                "AskData SQL attempt failed scene_id=%s attempt=2 prompt_chars=%d "
-                "elapsed_ms=%d error_type=%s",
-                snapshot.scene_id,
-                len(retry_prompt),
-                int((monotonic() - attempt_started) * 1000),
-                type(exc).__name__,
-            )
-            raise
-        logger.info(
-            "AskData SQL attempt completed scene_id=%s attempt=2 prompt_chars=%d "
-            "sql_chars=%d validated=true elapsed_ms=%d retry_columns=%d",
-            snapshot.scene_id,
-            len(retry_prompt),
-            len(retry_sql),
-            int((monotonic() - attempt_started) * 1000),
-            len(narrow_columns),
-        )
-        return retry_sql
+        return sql
 
     async def _generate_valid_sql(
         self, prompt: str, snapshot: Snapshot, *, dialect: str | None = None
@@ -385,93 +353,36 @@ class SceneQueryAgent:
         *,
         dialect: str | None = None,
     ) -> list[str]:
-        if cls._question_requests_exact_match(question):
-            return []
-        try:
-            statements = sqlglot.parse(
-                sql,
-                read=QueryAstValidator._sqlglot_dialect(dialect),
-            )
-        except Exception:
-            return []
-        column_metadata = cls._column_metadata(snapshot)
-        columns: list[str] = []
-        for statement in statements:
-            for node in statement.find_all(exp.EQ):
-                column = cls._string_literal_equality_column(node)
-                if column is None:
-                    continue
-                column_name = column.name
-                if cls._is_natural_text_column(column_name, column_metadata):
-                    columns.append(column_name)
-        return list(dict.fromkeys(columns))
+        return find_relaxable_filter_columns(
+            sql,
+            snapshot,
+            question,
+            dialect=dialect,
+        )
 
-    @staticmethod
-    def _string_literal_equality_column(node: exp.EQ) -> exp.Column | None:
-        left = node.args.get("this")
-        right = node.args.get("expression")
-        if isinstance(left, exp.Column) and isinstance(right, exp.Literal):
-            return left if right.is_string else None
-        if isinstance(right, exp.Column) and isinstance(left, exp.Literal):
-            return right if left.is_string else None
-        return None
+    @classmethod
+    def relax_text_equality_sql(
+        cls,
+        sql: str,
+        snapshot: Snapshot,
+        question: str,
+        *,
+        dialect: str | None = None,
+    ) -> tuple[str | None, list[str]]:
+        return relax_filter_equalities_sql(
+            sql,
+            snapshot,
+            question,
+            dialect=dialect,
+        )
 
     @staticmethod
     def _column_metadata(snapshot: Snapshot) -> dict[str, dict]:
-        schema = snapshot.runtime_config.get("schema", {})
-        columns = schema.get("columns") if isinstance(schema, dict) else None
-        if not isinstance(columns, list):
-            return {}
-        metadata = {}
-        for column in columns:
-            if not isinstance(column, dict):
-                continue
-            name = str(column.get("name") or "").strip()
-            if name:
-                metadata[name.lower()] = column
-        return metadata
+        return snapshot_column_metadata(snapshot)
 
     @staticmethod
     def _question_requests_exact_match(question: str) -> bool:
-        normalized = str(question or "").lower()
-        return any(hint in normalized for hint in _EXACT_MATCH_QUESTION_HINTS) or bool(
-            re.search(r"\b(?:id|uuid)\b", normalized)
-        )
-
-    @staticmethod
-    def _is_natural_text_column(
-        column_name: str,
-        column_metadata: dict[str, dict],
-    ) -> bool:
-        metadata = column_metadata.get(column_name.lower(), {})
-        data_type = str(metadata.get("data_type") or "").lower()
-        normalized_type = str(metadata.get("normalized_type") or "").lower()
-        text_like = normalized_type in {"string", "text"} or any(
-            hint in data_type for hint in _TEXT_DATA_TYPE_HINTS
-        )
-        combined = " ".join(
-            str(value or "")
-            for value in (
-                column_name,
-                metadata.get("comment"),
-                metadata.get("label"),
-                metadata.get("description"),
-                metadata.get("semantic_type"),
-            )
-        ).lower()
-        if SceneQueryAgent._looks_like_identifier_column(column_name):
-            return False
-        if any(hint in combined for hint in _STRUCTURED_COLUMN_HINTS):
-            return False
-        return text_like and any(
-            hint in combined for hint in _NATURAL_TEXT_COLUMN_HINTS
-        )
-
-    @staticmethod
-    def _looks_like_identifier_column(column_name: str) -> bool:
-        normalized = str(column_name or "").lower()
-        tokens = [token for token in re.split(r"[^a-z0-9]+", normalized) if token]
-        return any(token in {"id", "no", "uuid"} for token in tokens)
+        return question_requests_exact_match(question)
 
     @staticmethod
     def _parse_query_spec(response: str) -> QuerySpec:

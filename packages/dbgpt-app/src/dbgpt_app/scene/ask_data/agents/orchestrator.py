@@ -10,6 +10,7 @@ from typing import Any, Awaitable, Callable
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..planning.validator import PlanValidator
+from ..query.executor import QueryTimeoutError, QueryTooBroadError
 from ..query.query_spec import QuerySpec, SceneResult
 from ..query_service import SceneQueryService
 from ..result import ResultBundleBuilder
@@ -21,7 +22,7 @@ class QueryRunResult(BaseModel):
 
     status: str
     results: list[SceneResult] = Field(default_factory=list)
-    errors: list[dict[str, str]] = Field(default_factory=list)
+    errors: list[dict[str, Any]] = Field(default_factory=list)
     snapshot_ids: list[str] = Field(default_factory=list)
     combine: dict[str, Any] | None = None
     bundle: dict[str, Any] | None = None
@@ -174,7 +175,7 @@ class AskDataOrchestrator:
         task_semaphore = asyncio.Semaphore(self.max_parallel_tasks)
         datasource_semaphores: dict[str, asyncio.Semaphore] = {}
         results: list[SceneResult] = []
-        errors: list[dict[str, str]] = []
+        errors: list[dict[str, Any]] = []
 
         async def run_task(task: PlanTask) -> None:
             snapshot = snapshots[task.task_id]
@@ -190,7 +191,7 @@ class AskDataOrchestrator:
                 *,
                 duration_ms: int | None = None,
                 result: Any | None = None,
-                error: dict[str, str] | None = None,
+                error: dict[str, Any] | None = None,
             ) -> None:
                 if (
                     on_task_event is None
@@ -305,6 +306,47 @@ class AskDataOrchestrator:
                 )
                 await report_task_event("cancelled", duration_ms=duration_ms)
                 raise
+            except QueryTooBroadError as exc:
+                duration_ms = (
+                    max(0, int((monotonic() - task_started) * 1000))
+                    if task_started is not None
+                    else None
+                )
+                err_payload = {
+                    "task_id": task.task_id,
+                    "scene_id": exc.scene_id or task.scene_id,
+                    "scene_name": exc.scene_name,
+                    "code": exc.code,
+                    "message": exc.user_message,
+                    "estimated_rows": exc.estimated_rows,
+                    "threshold": exc.threshold,
+                    "suggestions": exc.suggestions,
+                }
+                await report_task_event(
+                    "failed",
+                    duration_ms=duration_ms,
+                    error=err_payload,
+                )
+                errors.append(err_payload)
+            except QueryTimeoutError as exc:
+                duration_ms = (
+                    max(0, int((monotonic() - task_started) * 1000))
+                    if task_started is not None
+                    else None
+                )
+                err_payload = {
+                    "task_id": task.task_id,
+                    "scene_id": task.scene_id,
+                    "code": exc.code,
+                    "message": exc.user_message,
+                    "timeout_seconds": exc.timeout_seconds,
+                }
+                await report_task_event(
+                    "failed",
+                    duration_ms=duration_ms,
+                    error=err_payload,
+                )
+                errors.append(err_payload)
             except Exception as exc:
                 duration_ms = (
                     max(0, int((monotonic() - task_started) * 1000))

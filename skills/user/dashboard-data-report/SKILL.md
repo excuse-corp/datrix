@@ -36,6 +36,7 @@ description: Generate a self-contained HTML dashboard from data with KPIs, chart
 - 用真实来源数据替换示例。根据需要填写 `kpi`、`gridA`、`table`、`globalNote`。缺少时间序列时，类别比较用 `bar` 或 `groupedBar`。其他图表和可选区块见 [图表配置](references/chart-config.md)。
 - 派生指标写成公式，用 `{"metric":"编号"}` 引用格式化数值。图表数据或其他数值字段用 `{"metric":"编号","raw":true}`。金额和百分比分别用 `unit:"currency"` 和 `unit:"percent"`。公式 `pct`、`delta`、`cagr` 返回百分数。没有派生指标时省略 `calcs`。
 - 用户只要求报告时设 `brief_delivery: true`。看到工具确认报告已展示后，调用 `terminate`，用一两句交付。用户同时要求在聊天中分析时，省略 `brief_delivery` 并给出所需分析。
+- 调用工具时确保 `Action Input` 是有效 JSON。字符串内容中需要英文双引号时写成 `\"`，不要使用未转义的双引号包裹词语。
 - 工具报错时修正指出的配置或公式并重试。基于来源披露单位、统计范围和舍入方式。
 
 ## 定制报告

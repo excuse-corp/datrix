@@ -158,6 +158,14 @@ async def delete(con_uid: str, service: Service = Depends(get_service)):
         service (Service): The service
     """
     service.delete(ServeRequest(conv_uid=con_uid))
+    try:
+        from dbgpt_app.openapi.api_v1.react_session_state import (
+            cleanup_conversation_temp_files,
+        )
+
+        cleanup_conversation_temp_files(con_uid)
+    except Exception:
+        pass
     return Result.succ(None)
 
 

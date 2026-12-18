@@ -6,7 +6,7 @@ import { STORAGE_THEME_KEY } from '@/utils/constants/index';
 import { useRequest } from 'ahooks';
 import { useSearchParams } from 'next/navigation';
 import { useRouter } from 'next/router';
-import { createContext, useEffect, useState } from 'react';
+import { createContext, useCallback, useEffect, useRef, useState } from 'react';
 
 type ThemeMode = 'dark' | 'light';
 
@@ -19,7 +19,10 @@ interface IChatContext {
   scene: IChatDialogueSchema['chat_mode'] | (string & {});
   chatId: string;
   model: string;
+  defaultModel: string;
   modelList: string[];
+  refreshModelList: (options?: { resetToDefault?: boolean }) => Promise<string[]>;
+  resetModelToDefault: () => void;
   dbParam?: string;
   agent: string;
   dialogueList?: DialogueListResponse;
@@ -57,7 +60,10 @@ const ChatContext = createContext<IChatContext>({
   scene: '',
   chatId: '',
   model: '',
+  defaultModel: '',
   modelList: [],
+  refreshModelList: async () => [],
+  resetModelToDefault: () => {},
   dbParam: undefined,
   dialogueList: [],
   agent: '',
@@ -105,14 +111,35 @@ const ChatContextProvider = ({ children }: { children: React.ReactElement }) => 
     app_code: '',
   });
 
-  // 获取model
-  const { data: modelList = [] } = useRequest(
+  // 获取model（后端保证默认模型排在首位，列表按固定顺序返回）
+  const { data: modelList = [], runAsync: fetchModelList } = useRequest(
     async () => {
       const [, res] = await apiInterceptors(getUsableModels());
       return res ?? [];
     },
     { ready: !isPublicPage && isAuthenticated },
   );
+  const modelListRef = useRef<string[]>([]);
+  modelListRef.current = modelList;
+
+  const refreshModelList = useCallback(
+    async (options?: { resetToDefault?: boolean }) => {
+      const nextList = (await fetchModelList()) ?? [];
+      modelListRef.current = nextList;
+      if (options?.resetToDefault) {
+        setModel(nextList[0] ?? '');
+      }
+      return nextList;
+    },
+    [fetchModelList],
+  );
+
+  const resetModelToDefault = useCallback(() => {
+    const defaultName = modelListRef.current[0];
+    if (defaultName) {
+      setModel(defaultName);
+    }
+  }, []);
 
   // 获取管理员列表
   const { run: queryAdminListRun } = useRequest(
@@ -161,7 +188,10 @@ const ChatContextProvider = ({ children }: { children: React.ReactElement }) => 
     scene,
     chatId,
     model,
+    defaultModel: modelList[0] ?? '',
     modelList,
+    refreshModelList,
+    resetModelToDefault,
     dbParam: dbParam || db_param,
     agent,
     setAgent,

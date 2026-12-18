@@ -3,7 +3,13 @@ import { ReactRunManagerProvider, useReactRunManager } from '@/app/react-run-man
 import SideBar from '@/components/layout/side-bar';
 import { installAxiosAuthRetry, installFetchAuthRetry, isAuthExpiryRedirecting } from '@/utils/auth-session';
 import { STORAGE_LANG_KEY, STORAGE_USERINFO_KEY } from '@/utils/constants/index';
-import { getInterfaceStyle, isDashboardStyle, type InterfaceStyle } from '@/utils/interface-style';
+import {
+  getInterfaceStyle,
+  isDashboardStyle,
+  isSlateLightStyle,
+  isSlateStyle,
+  type InterfaceStyle,
+} from '@/utils/interface-style';
 import { App, ConfigProvider, MappingAlgorithm, theme } from 'antd';
 import enUS from 'antd/locale/en_US';
 import zhCN from 'antd/locale/zh_CN';
@@ -34,15 +40,36 @@ const antdDarkTheme: MappingAlgorithm = (seedToken, mapToken) => {
   };
 };
 
+const antdObsidianTheme: MappingAlgorithm = (seedToken, mapToken) => {
+  return {
+    ...theme.darkAlgorithm(seedToken, mapToken),
+    colorBgBase: '#1C1D20',
+    colorBgContainer: '#212226',
+    colorBgElevated: '#23252A',
+    colorBgLayout: '#1C1D20',
+    colorBorder: '#33363F',
+    colorBorderSecondary: '#2A2C34',
+    colorText: '#F3F5F8',
+    colorTextSecondary: '#CBD2DC',
+    colorTextTertiary: '#939CAD',
+    colorTextPlaceholder: '#737C8D',
+    colorFillAlter: '#212226',
+    colorFillSecondary: '#292B32',
+  };
+};
+
 function CssWrapper({ children }: { children: React.ReactElement }) {
   const { mode } = useContext(ChatContext);
   const { i18n } = useTranslation();
 
   useEffect(() => {
     const interfaceStyle = getInterfaceStyle();
-    const effectiveMode = interfaceStyle === 'terminal' || isDashboardStyle(interfaceStyle) ? 'light' : mode;
-    document.body.classList.toggle('dark', effectiveMode === 'dark');
-    document.body.classList.toggle('light', effectiveMode !== 'dark');
+    const forceDark = isSlateStyle(interfaceStyle);
+    const forceLight = !forceDark && (interfaceStyle === 'terminal' || isDashboardStyle(interfaceStyle));
+    const isDark = forceDark || (!forceLight && mode === 'dark');
+    document.documentElement.classList.toggle('dark', isDark);
+    document.body.classList.toggle('dark', isDark);
+    document.body.classList.toggle('light', !isDark);
   }, [mode]);
 
   useEffect(() => {
@@ -55,10 +82,14 @@ function CssWrapper({ children }: { children: React.ReactElement }) {
       document.documentElement.dataset.interfaceStyle = interfaceStyle;
       document.body.classList.toggle('terminal', interfaceStyle === 'terminal');
       document.body.classList.toggle('dashboard', isDashboardStyle(interfaceStyle));
-      document.body.classList.toggle('workspace', interfaceStyle === 'workspace');
-      const forceLight = interfaceStyle === 'terminal' || isDashboardStyle(interfaceStyle);
-      document.body.classList.toggle('dark', !forceLight && mode === 'dark');
-      document.body.classList.toggle('light', forceLight || mode !== 'dark');
+      document.body.classList.toggle('slate', isSlateStyle(interfaceStyle));
+      document.body.classList.toggle('slate-light', isSlateLightStyle(interfaceStyle));
+      const forceDark = isSlateStyle(interfaceStyle);
+      const forceLight = !forceDark && (interfaceStyle === 'terminal' || isDashboardStyle(interfaceStyle));
+      const isDark = forceDark || (!forceLight && mode === 'dark');
+      document.documentElement.classList.toggle('dark', isDark);
+      document.body.classList.toggle('dark', isDark);
+      document.body.classList.toggle('light', !isDark);
     };
     syncInterfaceStyle();
     window.addEventListener('dataman-interface-style-change', syncInterfaceStyle);
@@ -179,33 +210,115 @@ function LayoutWrapper({ children }: { children: React.ReactNode }) {
       theme={{
         token: {
           colorPrimary:
-            interfaceStyle === 'terminal' ? '#292824' : isDashboardStyle(interfaceStyle) ? '#209F85' : '#0C75FC',
+            interfaceStyle === 'terminal'
+              ? '#292824'
+              : isSlateStyle(interfaceStyle)
+                ? '#5B8FD9'
+                : isSlateLightStyle(interfaceStyle)
+                  ? '#3E73C4'
+                  : isDashboardStyle(interfaceStyle)
+                    ? '#209F85'
+                    : '#0C75FC',
           colorText:
-            interfaceStyle === 'terminal' ? '#292824' : isDashboardStyle(interfaceStyle) ? '#1B2B27' : undefined,
+            interfaceStyle === 'terminal'
+              ? '#292824'
+              : isSlateStyle(interfaceStyle)
+                ? '#F5F7FA'
+                : isSlateLightStyle(interfaceStyle)
+                  ? '#141923'
+                  : isDashboardStyle(interfaceStyle)
+                    ? '#1B2B27'
+                    : undefined,
           colorTextSecondary:
-            interfaceStyle === 'terminal' ? '#716B60' : isDashboardStyle(interfaceStyle) ? '#6F8D83' : undefined,
+            interfaceStyle === 'terminal'
+              ? '#716B60'
+              : isSlateStyle(interfaceStyle)
+                ? '#C8CFD9'
+                : isSlateLightStyle(interfaceStyle)
+                  ? '#4E596C'
+                  : isDashboardStyle(interfaceStyle)
+                    ? '#6F8D83'
+                    : undefined,
           colorTextPlaceholder:
-            interfaceStyle === 'terminal' ? '#8A8174' : isDashboardStyle(interfaceStyle) ? '#9BB8AE' : undefined,
+            interfaceStyle === 'terminal'
+              ? '#8A8174'
+              : isSlateStyle(interfaceStyle)
+                ? '#848E9F'
+                : isSlateLightStyle(interfaceStyle)
+                  ? '#8D98AA'
+                  : isDashboardStyle(interfaceStyle)
+                    ? '#9BB8AE'
+                    : undefined,
           colorBgBase:
-            interfaceStyle === 'terminal' ? '#F3EDE2' : isDashboardStyle(interfaceStyle) ? '#F2F8F1' : undefined,
+            interfaceStyle === 'terminal'
+              ? '#F3EDE2'
+              : isSlateStyle(interfaceStyle)
+                ? '#1C1D20'
+                : isSlateLightStyle(interfaceStyle)
+                  ? '#FFFFFF'
+                  : isDashboardStyle(interfaceStyle)
+                    ? '#F2F8F1'
+                    : undefined,
           colorBgContainer:
-            interfaceStyle === 'terminal' ? '#FAF6EE' : isDashboardStyle(interfaceStyle) ? '#FFFFFF' : undefined,
+            interfaceStyle === 'terminal'
+              ? '#FAF6EE'
+              : isSlateStyle(interfaceStyle)
+                ? '#212226'
+                : isSlateLightStyle(interfaceStyle)
+                  ? '#FFFFFF'
+                  : isDashboardStyle(interfaceStyle)
+                    ? '#FFFFFF'
+                    : undefined,
           colorBgElevated:
-            interfaceStyle === 'terminal' ? '#FAF6EE' : isDashboardStyle(interfaceStyle) ? '#FFFFFF' : undefined,
+            interfaceStyle === 'terminal'
+              ? '#FAF6EE'
+              : isSlateStyle(interfaceStyle)
+                ? '#23252A'
+                : isSlateLightStyle(interfaceStyle)
+                  ? '#FFFFFF'
+                  : isDashboardStyle(interfaceStyle)
+                    ? '#FFFFFF'
+                    : undefined,
           colorBorder:
-            interfaceStyle === 'terminal' ? '#C9C0B1' : isDashboardStyle(interfaceStyle) ? '#E7F1EA' : undefined,
+            interfaceStyle === 'terminal'
+              ? '#C9C0B1'
+              : isSlateStyle(interfaceStyle)
+                ? '#363636'
+                : isSlateLightStyle(interfaceStyle)
+                  ? '#DDE3EC'
+                  : isDashboardStyle(interfaceStyle)
+                    ? '#E7F1EA'
+                    : undefined,
           colorBorderSecondary:
-            interfaceStyle === 'terminal' ? '#DED5C7' : isDashboardStyle(interfaceStyle) ? '#E7F1EA' : undefined,
-          borderRadius: interfaceStyle === 'terminal' ? 0 : isDashboardStyle(interfaceStyle) ? 14 : 4,
+            interfaceStyle === 'terminal'
+              ? '#DED5C7'
+              : isSlateStyle(interfaceStyle)
+                ? '#2D2D2D'
+                : isSlateLightStyle(interfaceStyle)
+                  ? '#EAEEF4'
+                  : isDashboardStyle(interfaceStyle)
+                    ? '#E7F1EA'
+                    : undefined,
+          borderRadius:
+            interfaceStyle === 'terminal'
+              ? 0
+              : isSlateStyle(interfaceStyle) || isSlateLightStyle(interfaceStyle)
+                ? 6
+                : isDashboardStyle(interfaceStyle)
+                  ? 14
+                  : 4,
           fontFamily:
             interfaceStyle === 'terminal'
               ? '"JetBrains Mono", "SFMono-Regular", Consolas, "Noto Sans SC", "Microsoft YaHei", monospace'
-              : isDashboardStyle(interfaceStyle)
-                ? '"Manrope", "Inter", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif'
-                : undefined,
+              : isSlateStyle(interfaceStyle) || isSlateLightStyle(interfaceStyle)
+                ? '"Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif'
+                : isDashboardStyle(interfaceStyle)
+                  ? '"Manrope", "Inter", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif'
+                  : undefined,
         },
-        algorithm:
-          interfaceStyle === 'terminal' || isDashboardStyle(interfaceStyle)
+        algorithm: isSlateStyle(interfaceStyle)
+          ? antdObsidianTheme
+          : interfaceStyle === 'terminal' || isDashboardStyle(interfaceStyle)
             ? undefined
             : mode === 'dark'
               ? antdDarkTheme
@@ -220,17 +333,37 @@ function LayoutWrapper({ children }: { children: React.ReactNode }) {
                 Card: { borderRadius: 0 },
                 Dropdown: { borderRadius: 0 },
               }
-            : isDashboardStyle(interfaceStyle)
+            : isSlateStyle(interfaceStyle)
               ? {
-                  Button: { borderRadius: 12, controlHeight: 36 },
-                  Input: { borderRadius: 12, controlHeight: 38 },
-                  Select: { borderRadius: 12, controlHeight: 38 },
-                  Modal: { borderRadius: 20 },
-                  Card: { borderRadius: 20 },
-                  Dropdown: { borderRadius: 12 },
-                  Tabs: { itemSelectedColor: '#209F85', inkBarColor: '#209F85' },
+                  Button: { borderRadius: 6, controlHeight: 32 },
+                  Input: { borderRadius: 6, controlHeight: 34 },
+                  Select: { borderRadius: 6, controlHeight: 34 },
+                  Modal: { borderRadius: 10 },
+                  Card: { borderRadius: 8 },
+                  Dropdown: { borderRadius: 8 },
+                  Tabs: { itemSelectedColor: '#8EB9F2', inkBarColor: '#5B8FD9' },
                 }
-              : undefined,
+              : isSlateLightStyle(interfaceStyle)
+                ? {
+                    Button: { borderRadius: 6, controlHeight: 32 },
+                    Input: { borderRadius: 6, controlHeight: 34 },
+                    Select: { borderRadius: 6, controlHeight: 34 },
+                    Modal: { borderRadius: 10 },
+                    Card: { borderRadius: 8 },
+                    Dropdown: { borderRadius: 8 },
+                    Tabs: { itemSelectedColor: '#2E5FA8', inkBarColor: '#3E73C4' },
+                  }
+                : isDashboardStyle(interfaceStyle)
+                  ? {
+                      Button: { borderRadius: 12, controlHeight: 36 },
+                      Input: { borderRadius: 12, controlHeight: 38 },
+                      Select: { borderRadius: 12, controlHeight: 38 },
+                      Modal: { borderRadius: 20 },
+                      Card: { borderRadius: 20 },
+                      Dropdown: { borderRadius: 12 },
+                      Tabs: { itemSelectedColor: '#209F85', inkBarColor: '#209F85' },
+                    }
+                  : undefined,
       }}
     >
       <App className='app-provider-root'>{renderContent()}</App>

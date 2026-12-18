@@ -507,39 +507,95 @@ class OpenAILLMClient(ProxyLLMClient):
             messages=messages, **payload
         )
         reasoning_content = ""
-        message_obj = chat_completion.choices[0].message
+        choice = chat_completion.choices[0]
+        message_obj = choice.message
         reasoning_content = _message_reasoning_text(message_obj)
-        text = chat_completion.choices[0].message.content or ""
+        text = message_obj.content or ""
+        finish_reason = getattr(choice, "finish_reason", None)
         usage_obj = getattr(chat_completion, "usage", None)
-        usage = usage_obj.dict() if usage_obj is not None else None
-        return ModelOutput.build(text, reasoning_content, usage=usage)
+        usage = (
+            usage_obj.model_dump()
+            if hasattr(usage_obj, "model_dump")
+            else usage_obj.dict()
+            if usage_obj is not None
+            else None
+        )
+        return ModelOutput.build(
+            text, reasoning_content, usage=usage, finish_reason=finish_reason
+        )
 
     async def generate_stream_v1(
         self, messages: List[Dict[str, Any]], payload: Dict[str, Any]
     ) -> AsyncIterator[ModelOutput]:
-        chat_completion = await self.client.chat.completions.create(
-            messages=messages, **payload
-        )
+        request_payload = dict(payload)
+        added_stream_options = False
+        if "stream_options" not in request_payload:
+            request_payload["stream_options"] = {"include_usage": True}
+            added_stream_options = True
+        try:
+            chat_completion = await self.client.chat.completions.create(
+                messages=messages, **request_payload
+            )
+        except Exception as exc:
+            if added_stream_options and "stream_options" in str(exc).lower():
+                request_payload.pop("stream_options", None)
+                chat_completion = await self.client.chat.completions.create(
+                    messages=messages, **request_payload
+                )
+            else:
+                raise
         text = ""
         reasoning_content = ""
         usage = None
+        finish_reason = None
         async for r in chat_completion:
-            if len(r.choices) == 0:
+            usage_updated = False
+            if getattr(r, "usage", None) is not None:
+                usage = (
+                    r.usage.model_dump()
+                    if hasattr(r.usage, "model_dump")
+                    else r.usage.dict()
+                )
+                usage_updated = True
+            choices = getattr(r, "choices", None) or []
+            if len(choices) == 0:
+                if usage_updated and (text or reasoning_content or finish_reason):
+                    yield ModelOutput.build(
+                        text,
+                        reasoning_content,
+                        usage=usage,
+                        finish_reason=finish_reason,
+                    )
                 continue
-            # Check for empty 'choices' issue in Azure GPT-4o responses
-            if r.choices[0] is not None and r.choices[0].delta is None:
+            choice0 = choices[0]
+            chunk_finish = getattr(choice0, "finish_reason", None)
+            finish_updated = False
+            if chunk_finish:
+                finish_reason = chunk_finish
+                finish_updated = True
+            delta_obj = getattr(choice0, "delta", None)
+            if delta_obj is None:
+                if finish_updated or usage_updated:
+                    yield ModelOutput.build(
+                        text,
+                        reasoning_content,
+                        usage=usage,
+                        finish_reason=finish_reason,
+                    )
                 continue
-            delta_obj = r.choices[0].delta
             new_reasoning = _message_reasoning_text(delta_obj)
             if new_reasoning:
                 reasoning_content += new_reasoning
-            new_content = r.choices[0].delta.content or ""
+            new_content = getattr(delta_obj, "content", None) or ""
             if new_content:
                 text += new_content
-            if new_content or new_reasoning:
-                if hasattr(r, "usage") and r.usage is not None:
-                    usage = r.usage.dict()
-                yield ModelOutput.build(text, reasoning_content, usage=usage)
+            if new_content or new_reasoning or finish_updated or usage_updated:
+                yield ModelOutput.build(
+                    text,
+                    reasoning_content,
+                    usage=usage,
+                    finish_reason=finish_reason,
+                )
 
     async def models(self) -> List[ModelMetadata]:
         model_metadata = ModelMetadata(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from time import monotonic
 from typing import Any
 
@@ -12,6 +13,12 @@ from .query.capabilities import (
 )
 from .query.compiler import CompiledQuery, QuerySpecCompiler
 from .query.executor import SafeSceneQueryExecutor
+from .query.sql_matching import (
+    is_effectively_empty_sql_result,
+    relax_filter_equalities_sql,
+)
+
+logger = logging.getLogger(__name__)
 from .query.query_spec import FieldLineage, QuerySpec, ResultColumn, SceneResult, build_field_ref
 from .rag.manager import SceneKnowledgeManager
 from .result.sql_explanation import build_sql_explanation
@@ -108,7 +115,91 @@ class SceneQueryService:
             snapshot,
             enforce_row_limit=False,
         )
+        schema_cfg = snapshot.runtime_config.get("schema")
+        dialect = getattr(getattr(engine, "dialect", None), "name", None) or (
+            schema_cfg.get("dialect") if isinstance(schema_cfg, dict) else None
+        )
+        question = str((rag or {}).get("question") or "").strip()
+        relaxed_columns: list[str] = []
+        if is_effectively_empty_sql_result(sql, keys, rows, dialect=dialect):
+            candidate_sql, candidate_columns = relax_filter_equalities_sql(
+                sql,
+                snapshot,
+                question,
+                dialect=dialect,
+            )
+            if candidate_sql and candidate_columns and candidate_sql != sql:
+                fallback_started = monotonic()
+                try:
+                    self.executor.ast_validator.validate(
+                        candidate_sql, snapshot, dialect=dialect
+                    )
+                    candidate_compiled = CompiledQuery(
+                        candidate_sql,
+                        {},
+                        [],
+                        "llm-sql-1",
+                        f"sha256:{hashlib.sha256((task_id + candidate_sql).encode('utf-8')).hexdigest()}",
+                    )
+                    (
+                        cand_keys,
+                        cand_rows,
+                        cand_truncated,
+                        cand_duration,
+                    ) = self.executor.execute(
+                        engine,
+                        candidate_compiled,
+                        snapshot,
+                        enforce_row_limit=False,
+                    )
+                    query_duration += cand_duration
+                    if not is_effectively_empty_sql_result(
+                        candidate_sql, cand_keys, cand_rows, dialect=dialect
+                    ):
+                        sql = candidate_sql
+                        compiled = candidate_compiled
+                        sql_hash = (
+                            f"sha256:{hashlib.sha256(sql.encode('utf-8')).hexdigest()}"
+                        )
+                        keys = cand_keys
+                        rows = cand_rows
+                        truncated = cand_truncated
+                        relaxed_columns = candidate_columns
+                        logger.info(
+                            "AskData SQL zero-result fallback matched scene_id=%s "
+                            "columns=%s rows=%d elapsed_ms=%d",
+                            snapshot.scene_id,
+                            ",".join(relaxed_columns),
+                            len(rows),
+                            int((monotonic() - fallback_started) * 1000),
+                        )
+                    else:
+                        logger.info(
+                            "AskData SQL zero-result fallback remained empty "
+                            "scene_id=%s columns=%s elapsed_ms=%d",
+                            snapshot.scene_id,
+                            ",".join(candidate_columns),
+                            int((monotonic() - fallback_started) * 1000),
+                        )
+                except Exception:
+                    logger.warning(
+                        "AskData SQL zero-result fallback skipped due to error "
+                        "scene_id=%s",
+                        snapshot.scene_id,
+                        exc_info=True,
+                    )
         sql_explanation = build_sql_explanation(sql, snapshot)
+        if relaxed_columns:
+            note = "精确匹配未命中记录，已自动按包含匹配放宽筛选条件"
+            rules = list(sql_explanation.get("business_rules") or [])
+            if note not in rules:
+                rules.append(note)
+                sql_explanation["business_rules"] = rules
+            summary = str(sql_explanation.get("summary") or "").rstrip("。")
+            if note not in summary:
+                sql_explanation["summary"] = (
+                    f"{summary}；{note}。" if summary else f"{note}。"
+                )
         sql_metrics = {
             str(item.get("key")): item
             for item in sql_explanation.get("metrics", [])

@@ -1,11 +1,23 @@
 import { STORAGE_INTERFACE_STYLE_KEY } from '@/utils/constants/index';
 
-export type InterfaceStyle = 'default' | 'industrial' | 'terminal' | 'dashboard' | 'workspace';
+export type InterfaceStyle = 'default' | 'industrial' | 'terminal' | 'dashboard' | 'slate' | 'slate-light';
 
-const INTERFACE_STYLES: InterfaceStyle[] = ['dashboard', 'workspace'];
+export const INTERFACE_STYLES: InterfaceStyle[] = ['dashboard', 'slate', 'slate-light'];
+
+export function isSlateStyle(style: InterfaceStyle): boolean {
+  return style === 'slate';
+}
+
+export function isSlateLightStyle(style: InterfaceStyle): boolean {
+  return style === 'slate-light';
+}
+
+export function isWorkbenchStyle(style: InterfaceStyle): boolean {
+  return style === 'slate' || style === 'slate-light';
+}
 
 export function isDashboardStyle(style: InterfaceStyle): boolean {
-  return style === 'dashboard' || style === 'workspace';
+  return style === 'dashboard' || isWorkbenchStyle(style);
 }
 
 export function getInterfaceStyle(): InterfaceStyle {

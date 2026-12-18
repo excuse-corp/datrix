@@ -105,13 +105,48 @@ def build_scene_fragment(snapshot: Any) -> OntologyGraph:
     return OntologyGraph(nodes=nodes, edges=edges)
 
 
+def _merge_scene_node(existing: OntologyNode, incoming: OntologyNode) -> OntologyNode:
+    """Enrich Markdown-synthesized scene stub nodes with authoritative scene metadata."""
+    existing_data = dict(existing.data or {})
+    incoming_data = dict(incoming.data or {})
+    is_placeholder = bool(existing_data.pop("placeholder", False))
+    merged_name = existing.name
+    if (
+        (is_placeholder or not existing.name or existing.name == existing.id)
+        and incoming.name
+        and incoming.name != incoming.id
+    ):
+        merged_name = incoming.name
+    merged_description = existing.description or incoming.description
+    if existing.aliases and incoming.aliases:
+        merged_aliases = list(dict.fromkeys([*existing.aliases, *incoming.aliases]))
+    else:
+        merged_aliases = list(existing.aliases or incoming.aliases)
+    merged_provenance = list(existing.provenance or incoming.provenance)
+    merged_data = {**incoming_data, **existing_data}
+    merged_data.pop("placeholder", None)
+    return existing.model_copy(
+        update={
+            "name": merged_name,
+            "description": merged_description,
+            "aliases": merged_aliases,
+            "provenance": merged_provenance,
+            "data": merged_data,
+        }
+    )
+
+
 def merge_graphs(*graphs: OntologyGraph) -> OntologyGraph:
     """Manual Ontology wins on duplicate IDs; generated fragments fill gaps."""
     nodes: dict[str, OntologyNode] = {}
     edges: dict[str, OntologyEdge] = {}
     for graph in graphs:
         for node in graph.nodes:
-            nodes.setdefault(node.id, node)
+            existing = nodes.get(node.id)
+            if existing is None:
+                nodes[node.id] = node
+            elif existing.type == "scene" and node.type == "scene":
+                nodes[node.id] = _merge_scene_node(existing, node)
         for edge in graph.edges:
             edges.setdefault(edge.id, edge)
     return OntologyGraph(nodes=list(nodes.values()), edges=list(edges.values()))

@@ -2,7 +2,7 @@
 @import './opencode-theme.css';
 @import './terminal-theme.css';
 @import './dashboard-theme.css';
-@import './workspace-theme.css';
+@import './slate-theme.css';
 
 @tailwind base;
 @tailwind components;
@@ -109,13 +109,11 @@ body {
   background: #555;
 }
 
-
-
 .dark :where(.css-dev-only-do-not-override-18iikkb).ant-tabs .ant-tabs-tab-btn {
   color: white;
 }
 
-:where(.css-dev-only-do-not-override-18iikkb).ant-form-item .ant-form-item-label>label {
+:where(.css-dev-only-do-not-override-18iikkb).ant-form-item .ant-form-item-label > label {
   height: 36px;
 }
 
@@ -140,7 +138,8 @@ body {
 }
 
 @keyframes shake {
-  0%, 100% {
+  0%,
+  100% {
     transform: translateX(0);
   }
   25% {
@@ -205,7 +204,7 @@ pre {
     right: 1rem !important;
     gap: 0.5rem;
   }
-  
+
   .float-button-container button {
     width: 2.25rem !important;
     height: 2.25rem !important;
@@ -217,7 +216,7 @@ pre {
     right: 1.5rem !important;
     gap: 0.5rem;
   }
-  
+
   .float-button-container button {
     width: 2.5rem !important;
     height: 2.5rem !important;
@@ -234,7 +233,7 @@ table {
   height: inherit;
 }
 
-.rc-md-editor .editor-container>.section {
+.rc-md-editor .editor-container > .section {
   border-right: none !important;
 }
 
@@ -277,7 +276,7 @@ table {
 
 /* Industrial Archive interface mode */
 .industrial-hero-title {
-  font-family: Geist, "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  font-family: Geist, 'Noto Sans SC', 'Microsoft YaHei', sans-serif;
 }
 
 [data-interface-style='industrial'] {
@@ -296,7 +295,7 @@ table {
 [data-interface-style='industrial'] body.dark {
   background: var(--archive-surface) !important;
   color: var(--archive-outline) !important;
-  font-family: Geist, "Noto Sans SC", "Microsoft YaHei", sans-serif !important;
+  font-family: Geist, 'Noto Sans SC', 'Microsoft YaHei', sans-serif !important;
 }
 
 [data-interface-style='industrial'] .dataman-chat-home,
@@ -358,7 +357,7 @@ table {
 [data-interface-style='industrial'] .dataman-chat-home .font-mono,
 [data-interface-style='industrial'] .dataman-chat-home code,
 [data-interface-style='industrial'] .dataman-chat-home pre {
-  font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace !important;
+  font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace !important;
   letter-spacing: 0 !important;
 }
 
@@ -392,7 +391,7 @@ table {
   background: var(--archive-surface);
   color: var(--archive-outline);
   box-shadow: 2px 2px 0 var(--archive-outline);
-  font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+  font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
 }
 
 [data-interface-style='industrial'] .interface-style-switch:hover {
@@ -425,19 +424,19 @@ table {
 }
 
 [data-interface-style='industrial'] .dataman-chat-home h1 {
-  font-family: Geist, "Noto Sans SC", "Microsoft YaHei", sans-serif !important;
+  font-family: Geist, 'Noto Sans SC', 'Microsoft YaHei', sans-serif !important;
   font-size: 24px !important;
   letter-spacing: 0 !important;
 }
 
 [data-interface-style='industrial'] .dataman-chat-home .font-serif {
-  font-family: Geist, "Noto Sans SC", "Microsoft YaHei", sans-serif !important;
+  font-family: Geist, 'Noto Sans SC', 'Microsoft YaHei', sans-serif !important;
 }
 
 [data-interface-style='industrial'] .dataman-chat-home textarea,
 [data-interface-style='industrial'] .dataman-chat-home input {
   color: var(--archive-outline) !important;
-  font-family: Geist, "Noto Sans SC", "Microsoft YaHei", sans-serif !important;
+  font-family: Geist, 'Noto Sans SC', 'Microsoft YaHei', sans-serif !important;
 }
 
 [data-interface-style='industrial'] .dataman-chat-home textarea:focus,
@@ -486,7 +485,7 @@ table {
   min-width: 240px !important;
   padding: 1rem 1rem 0 !important;
   background: var(--archive-surface-dim) !important;
-  font-family: Geist, "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  font-family: Geist, 'Noto Sans SC', 'Microsoft YaHei', sans-serif;
 }
 
 [data-interface-style='industrial'] .dataman-sidebar > :first-child {
@@ -530,7 +529,7 @@ table {
   padding: 8px 12px;
   border: 1px solid var(--archive-outline);
   box-shadow: 2px 2px 0 var(--archive-outline);
-  font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+  font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
   background: var(--archive-primary) !important;
   color: #fff !important;
 }
@@ -587,7 +586,7 @@ table {
   margin: 16px 16px 8px !important;
   padding: 8px 0 !important;
   color: var(--archive-text-muted) !important;
-  font-family: Geist, "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  font-family: Geist, 'Noto Sans SC', 'Microsoft YaHei', sans-serif;
   font-size: 14px !important;
   font-weight: 400;
   letter-spacing: 0 !important;
@@ -606,20 +605,20 @@ table {
 
 [data-interface-style='industrial'] .dataman-sidebar .flex-1.overflow-y-auto a .font-medium {
   color: var(--archive-outline) !important;
-  font-family: Geist, "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  font-family: Geist, 'Noto Sans SC', 'Microsoft YaHei', sans-serif;
   font-weight: 600;
 }
 
 [data-interface-style='industrial'] .dataman-sidebar .flex-1.overflow-y-auto a .font-normal {
   color: var(--archive-outline) !important;
-  font-family: Geist, "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  font-family: Geist, 'Noto Sans SC', 'Microsoft YaHei', sans-serif;
   font-size: 14px !important;
   font-weight: 400;
 }
 
 [data-interface-style='industrial'] .dataman-sidebar .flex-1.overflow-y-auto a .text-\[11px\] {
   color: var(--archive-text-muted) !important;
-  font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+  font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
 }
 
 [data-interface-style='industrial'] .dataman-sidebar > div:last-child > span {
@@ -641,7 +640,7 @@ table {
   min-height: 48px !important;
   padding: 0 32px !important;
   background: var(--archive-surface) !important;
-  font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+  font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
 }
 
 [data-interface-style='industrial'] .industrial-platform-name {
@@ -660,7 +659,7 @@ table {
   height: 28px;
   padding: 0 10px;
   border: 1px solid var(--archive-outline);
-  font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+  font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
   font-size: 11px;
 }
 
@@ -699,7 +698,7 @@ table {
   justify-content: flex-start;
   border-bottom: 0;
   color: var(--archive-outline) !important;
-  font-family: Geist, "Noto Sans SC", "Microsoft YaHei", sans-serif !important;
+  font-family: Geist, 'Noto Sans SC', 'Microsoft YaHei', sans-serif !important;
   font-size: 24px !important;
   text-transform: none;
 }
@@ -725,7 +724,7 @@ table {
   max-width: 320px;
   margin: 0 !important;
   color: var(--archive-text-muted) !important;
-  font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+  font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
   font-size: 12px !important;
   line-height: 1.5;
   letter-spacing: 0 !important;
@@ -734,7 +733,7 @@ table {
 
 [data-interface-style='industrial'] .industrial-hero-slogan {
   color: var(--archive-text-muted) !important;
-  font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+  font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
   letter-spacing: 0 !important;
 }
 
@@ -773,7 +772,7 @@ table {
   min-height: 128px !important;
   padding: 12px 8px 8px !important;
   color: var(--archive-outline) !important;
-  font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace !important;
+  font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace !important;
   font-size: 14px !important;
   line-height: 28px !important;
 }
@@ -810,9 +809,9 @@ table {
 }
 
 [data-interface-style='industrial'] .industrial-command-toolbar .ant-btn-primary::after {
-  content: "EXECUTE";
+  content: 'EXECUTE';
   margin-left: 4px;
-  font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+  font-family: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
   font-size: 11px;
 }
 
@@ -828,10 +827,7 @@ table {
   box-shadow: none !important;
 }
 
-[data-interface-style='industrial']
-  .industrial-command-toolbar
-  .model-selector-premium
-  .ant-select-selection-item,
+[data-interface-style='industrial'] .industrial-command-toolbar .model-selector-premium .ant-select-selection-item,
 [data-interface-style='industrial']
   .industrial-command-toolbar
   .model-selector-premium
@@ -1036,5 +1032,236 @@ html[data-interface-style='industrial'] .dashboard-chat-context-panel {
     flex: none !important;
     width: 100% !important;
     max-width: none !important;
+  }
+}
+
+/* Skills management page base layout & fallback styles */
+.dashboard-skills-page .skills-add-btn {
+  height: 36px;
+  padding: 0 16px;
+  font-weight: 600;
+}
+
+.dashboard-skills-page .skills-search-input {
+  height: 36px;
+}
+
+.dashboard-skills-page .skills-filter-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  border: 1px solid #e5e7eb;
+  background: #f3f4f6;
+}
+
+.dark .dashboard-skills-page .skills-filter-group {
+  border-color: rgba(255, 255, 255, 0.08);
+  background: #18191c;
+}
+
+.dashboard-skills-page .skills-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: #6b7280;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.dashboard-skills-page .skills-filter-pill:hover {
+  color: #111827;
+  background: rgba(255, 255, 255, 0.7);
+}
+
+.dashboard-skills-page .skills-filter-pill-active {
+  background: #ffffff;
+  border-color: #d1d5db;
+  color: #111827;
+  font-weight: 600;
+}
+
+.dashboard-skills-page .skills-filter-count {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.75;
+}
+
+.dashboard-skills-page .skills-filter-pill-active .skills-filter-count {
+  opacity: 0.95;
+}
+
+.dashboard-skills-page .skills-result-meta,
+.dashboard-skills-page .skills-meta-text,
+.skills-detail-modal .skills-meta-text {
+  color: #6b7280;
+}
+
+.dashboard-skills-page .skills-empty-box {
+  background: #ffffff;
+  border: 1px solid #e5e7eb;
+  border-radius: 14px;
+}
+
+.dashboard-skills-page .skills-card {
+  background: #ffffff;
+  border: 1px solid #e5e7eb;
+  border-radius: 14px;
+  transition:
+    border-color 150ms ease,
+    background-color 150ms ease,
+    box-shadow 150ms ease,
+    transform 150ms ease;
+}
+
+.dashboard-skills-page .skills-card:hover {
+  border-color: #93c5fd;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.06);
+}
+
+.dashboard-skills-page .skills-card-disabled {
+  background: #f9fafb;
+}
+
+.dashboard-skills-page .skills-card-icon,
+.skills-detail-modal .skills-card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  border-radius: 9px;
+  font-size: 16px;
+  background: #eff6ff;
+  border: 1px solid #dbeafe;
+  color: #2563eb;
+}
+
+.skills-detail-modal .skills-detail-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  font-size: 14px;
+}
+
+.dashboard-skills-page .skills-card-title {
+  color: #111827;
+}
+
+.dashboard-skills-page .skills-card-desc {
+  color: #4b5563;
+}
+
+.dashboard-skills-page .skills-card-footer {
+  border-top: 1px solid #f1f5f9;
+}
+
+.skills-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.skills-badge-official {
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1d4ed8;
+}
+
+.skills-badge-custom {
+  background: #f3f4f6;
+  border: 1px solid #e5e7eb;
+  color: #374151;
+}
+
+.skills-badge-muted {
+  background: #f3f4f6;
+  border: 1px solid #e5e7eb;
+  color: #6b7280;
+}
+
+.dashboard-skills-page .skills-card-detail-link {
+  color: #6b7280;
+  transition: color 140ms ease;
+}
+
+.dashboard-skills-page .skills-card:hover .skills-card-detail-link {
+  color: #2563eb;
+}
+
+.dashboard-skills-page .skills-card-more-btn,
+.skills-detail-modal .skills-modal-icon-btn {
+  color: #6b7280;
+  cursor: pointer;
+  border: 0;
+  background: transparent;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease;
+}
+
+.dashboard-skills-page .skills-card-more-btn:hover,
+.skills-detail-modal .skills-modal-icon-btn:hover {
+  background: #f3f4f6;
+  color: #111827;
+}
+
+.skills-detail-modal .skills-detail-header {
+  border-bottom: 1px solid #e5e7eb;
+}
+
+.skills-detail-modal .skills-detail-title {
+  color: #111827;
+}
+
+.skills-detail-modal .skills-detail-sidebar {
+  background: #f8fafc;
+  border-right: 1px solid #e5e7eb;
+}
+
+.skills-detail-modal .skills-detail-yaml {
+  background: #f8fafc;
+  border: 1px solid #e5e7eb;
+}
+
+.skills-detail-modal .skills-detail-yaml-header {
+  border-bottom: 1px solid #e5e7eb;
+}
+
+.skills-detail-modal .skills-detail-yaml-pre {
+  color: #1f2937;
+}
+
+.skills-detail-modal .ant-modal-content {
+  padding: 0 !important;
+  overflow: hidden;
+}
+
+@media (max-width: 767px) {
+  .skills-detail-modal .skills-detail-sidebar {
+    border-right: 0 !important;
+    border-bottom: 1px solid #e5e7eb;
+    max-height: 200px;
   }
 }

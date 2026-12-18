@@ -4,11 +4,16 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import logging
+import os
+import re
 import uuid
 from asyncio import CancelledError, Semaphore, gather
+from collections import Counter
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
@@ -34,6 +39,409 @@ _ASK_DATA_RESULT_ANALYSIS_GUIDANCE = [
     "存在空值、零值、极端值或查询警告时，提示可能的数据质量、口径或业务风险。",
     "只基于查询结果给结论；未命中的场景只能作为后续分析方向，不要当作事实。",
 ]
+
+DIRECT_FINALIZE_MAX_ROWS = 10
+DIRECT_FINALIZE_MAX_AGGREGATED_ROWS = 25
+SAMPLE_ROWS_FOR_AGENT = 5
+SAMPLE_ROWS_FOR_FINALIZATION = 10
+SAMPLE_ROWS_FOR_FINALIZATION_WITH_CODE = 5
+
+_SQL_GROUP_BY_RE = re.compile(r"\bgroup\s+by\b", re.IGNORECASE)
+_SQL_SELECT_AGG_RE = re.compile(
+    r"^\s*(?:with\b.*?\)\s*)?select\b(?P<select_clause>.*?)\bfrom\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_SQL_AGG_FUNC_RE = re.compile(
+    r"\b(?:count|sum|avg|min|max)\s*\(",
+    re.IGNORECASE,
+)
+_NON_METRIC_NUMERIC_NAME_RE = re.compile(
+    r"(?:^|_)(?:id|no|num|code|phone|mobile|tel|zip|year|month|day|date)(?:$|_)",
+    re.IGNORECASE,
+)
+
+
+def _scene_is_aggregated(scene_item: dict[str, Any]) -> bool:
+    if scene_item.get("is_aggregated") is True:
+        return True
+    for column in scene_item.get("columns") or []:
+        if isinstance(column, dict) and column.get("aggregation"):
+            return True
+    sql = str(scene_item.get("sql") or "").strip()
+    if sql:
+        if _SQL_GROUP_BY_RE.search(sql):
+            return True
+        match = _SQL_SELECT_AGG_RE.search(sql)
+        if match and _SQL_AGG_FUNC_RE.search(match.group("select_clause")):
+            return True
+    return False
+
+
+def evidence_needs_code_analysis(
+    evidence: dict[str, Any] | None,
+    *,
+    max_direct_rows: int = DIRECT_FINALIZE_MAX_ROWS,
+) -> bool:
+    """Return True when AskData results should return to ReAct instead of direct finalize."""
+    if not isinstance(evidence, dict):
+        return False
+    scenes_list = [
+        scene for scene in (evidence.get("scenes") or []) if isinstance(scene, dict)
+    ]
+    if any(bool(scene.get("truncated")) for scene in scenes_list):
+        return True
+    combined = evidence.get("combined")
+    if isinstance(combined, dict) and combined.get("mode") in {"compare", "derived"}:
+        combined_rows = combined.get("rows") or []
+        return len(combined_rows) > max_direct_rows
+    for scene in scenes_list:
+        raw_rows = scene.get("rows") or []
+        row_count = (
+            int(scene["row_count"])
+            if scene.get("row_count") is not None
+            else len(raw_rows)
+        )
+        if scene.get("is_aggregated"):
+            if row_count > DIRECT_FINALIZE_MAX_AGGREGATED_ROWS:
+                return True
+        elif row_count > max_direct_rows:
+            return True
+    return False
+
+
+def _safe_filename_stem(value: str, fallback: str = "dataset") -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\s]+', "_", str(value or "").strip()).strip("._")
+    return cleaned[:48] or fallback
+
+
+def _materialize_ask_data_datasets(
+    evidence: dict[str, Any], conv_id: str | None
+) -> list[dict[str, Any]]:
+    """Write non-empty scene rows to UTF-8-SIG CSV files inside the session work_dir."""
+    if not conv_id:
+        return []
+    try:
+        from dbgpt.configs.model_config import PILOT_PATH
+    except Exception:
+        return []
+
+    safe_cid = re.sub(r"[^A-Za-z0-9_.-]", "_", str(conv_id)) or "default"
+    work_dir = os.path.join(PILOT_PATH, "tmp", safe_cid)
+    query_id = str(evidence.get("query_id") or uuid.uuid4().hex[:12])
+    safe_qid = re.sub(r"[^A-Za-z0-9_-]", "_", query_id) or "query"
+    short_qid = safe_qid[-8:]
+    datasets: list[dict[str, Any]] = []
+
+    for idx, scene in enumerate(evidence.get("scenes") or []):
+        if not isinstance(scene, dict):
+            continue
+        rows = scene.get("rows") or []
+        if not isinstance(rows, list) or not rows:
+            continue
+        columns = [
+            col
+            for col in (scene.get("columns") or [])
+            if isinstance(col, dict) and col.get("key")
+        ]
+        col_keys = [str(col["key"]) for col in columns]
+        if not col_keys and isinstance(rows[0], dict):
+            col_keys = [str(k) for k in rows[0].keys()]
+        if not col_keys:
+            continue
+
+        try:
+            os.makedirs(work_dir, exist_ok=True)
+            disk_name = f"ask_data_{safe_qid}_{idx + 1}.csv"
+            file_path = os.path.join(work_dir, disk_name)
+            with open(file_path, "w", encoding="utf-8-sig", newline="") as handle:
+                writer = csv.DictWriter(
+                    handle, fieldnames=col_keys, extrasaction="ignore"
+                )
+                writer.writeheader()
+                for row in rows:
+                    if isinstance(row, dict):
+                        writer.writerow(
+                            {k: ("" if row.get(k) is None else row.get(k)) for k in col_keys}
+                        )
+            size_bytes = os.path.getsize(file_path)
+        except Exception:
+            logger.warning(
+                "Failed to materialize AskData CSV for query_id=%s scene=%s",
+                query_id,
+                scene.get("scene_id"),
+                exc_info=True,
+            )
+            continue
+
+        scene_name = str(scene.get("scene_name") or scene.get("scene_id") or "查询结果")
+        display_name = f"{_safe_filename_stem(scene_name, 'ask_data')}_{short_qid}.csv"
+        caliber_summary = ""
+        if isinstance(scene.get("data_caliber"), dict):
+            caliber_summary = str(scene["data_caliber"].get("summary") or "")[:600]
+        row_count = (
+            int(scene["row_count"])
+            if scene.get("row_count") is not None
+            else len(rows)
+        )
+        dataset_meta = {
+            "dataset_id": f"{safe_qid}_{idx + 1}",
+            "query_id": query_id,
+            "call_id": str(evidence.get("call_id") or ""),
+            "scene_id": str(scene.get("scene_id") or ""),
+            "scene_name": scene_name,
+            "question": str(evidence.get("question") or ""),
+            "file_name": display_name,
+            "disk_name": disk_name,
+            "file_path": file_path,
+            "row_count": row_count,
+            "column_count": len(col_keys),
+            "columns": [
+                {
+                    "key": str(col.get("key") or ""),
+                    "label": str(col.get("label") or col.get("key") or ""),
+                }
+                for col in columns
+            ]
+            or [{"key": key, "label": key} for key in col_keys],
+            "size_bytes": size_bytes,
+            "truncated": bool(scene.get("truncated")),
+            "is_aggregated": bool(scene.get("is_aggregated")),
+            "data_caliber_summary": caliber_summary,
+            "created_at": _utc_now(),
+        }
+        scene["dataset_file"] = {
+            "dataset_id": dataset_meta["dataset_id"],
+            "file_name": dataset_meta["file_name"],
+            "file_path": dataset_meta["file_path"],
+            "row_count": dataset_meta["row_count"],
+            "column_count": dataset_meta["column_count"],
+            "size_bytes": dataset_meta["size_bytes"],
+        }
+        datasets.append(dataset_meta)
+    return datasets
+
+
+def compact_data_caliber(
+    caliber: Any, *, omit_repeated_rules: bool = False
+) -> Any:
+    """Drop duplicated business_rules when already embedded in summary, and optionally elide repeated scene rules."""
+    if not isinstance(caliber, dict):
+        return caliber
+    cleaned = dict(caliber)
+    summary = str(cleaned.get("summary") or "")
+    if "需要注意：" in summary and "business_rules" in cleaned:
+        cleaned.pop("business_rules", None)
+    if omit_repeated_rules:
+        cleaned.pop("business_rules", None)
+        if "需要注意：" in summary:
+            cleaned["summary"] = (
+                summary.split("需要注意：", 1)[0].rstrip("；; ")
+                + "（通用业务规则见同场景结果）"
+            )
+    return cleaned
+
+
+def _prepare_agent_observation_evidence(
+    evidence: dict[str, Any],
+    *,
+    sample_rows: int = SAMPLE_ROWS_FOR_AGENT,
+) -> dict[str, Any]:
+    """Shape the AskData tool observation for ReAct: strip internal noise and sample large detail sets."""
+    needs_code = evidence_needs_code_analysis(evidence)
+    has_caliber = any(
+        isinstance(scene.get("data_caliber"), dict)
+        for scene in (evidence.get("scenes") or [])
+        if isinstance(scene, dict)
+    )
+    skip_top_keys = {"_ontology_context_for_planning"}
+    if has_caliber:
+        skip_top_keys.add("answer")
+    if needs_code:
+        skip_top_keys.add("analysis_guidance_for_final_answer")
+
+    cleaned_scenes = []
+    for raw_scene in evidence.get("scenes") or []:
+        if not isinstance(raw_scene, dict):
+            continue
+        scene = {k: v for k, v in raw_scene.items() if k != "field_lineage"}
+        if "data_caliber" in scene:
+            scene["data_caliber"] = compact_data_caliber(scene.get("data_caliber"))
+        cleaned_scenes.append(scene)
+
+    view: dict[str, Any] = {
+        **{k: v for k, v in evidence.items() if k not in skip_top_keys},
+        "scenes": cleaned_scenes,
+    }
+    if not needs_code:
+        return view
+
+    view["requires_code_analysis"] = True
+    if "_ontology_context_for_planning" in evidence:
+        plan_ontology = str(evidence.get("_ontology_context_for_planning") or "").strip()
+        if plan_ontology:
+            view["ontology_context_for_analysis"] = plan_ontology
+        else:
+            view.pop("ontology_context_for_analysis", None)
+    any_truncated = False
+    for scene in view["scenes"]:
+        if scene.get("truncated"):
+            any_truncated = True
+        rows = scene.get("rows") or []
+        if (
+            isinstance(rows, list)
+            and len(rows) > sample_rows
+            and scene.get("dataset_file")
+        ):
+            scene["rows"] = rows[:sample_rows]
+            scene["rows_omitted"] = len(rows) - sample_rows
+            scene["sample_only"] = True
+
+    if any_truncated:
+        view["next_action"] = (
+            "注意：本次查询结果已被数据库执行器截断（truncated=true），落盘 CSV 仅包含局部样本，"
+            "严禁对截断 CSV 直接做全量求和、计数或排名。如需全量统计指标，请再次调用 ask_data_query "
+            "请求数据库侧聚合统计；局部明细样本仅用于抽样参考。"
+        )
+    else:
+        view["next_action"] = (
+            "本次查询返回了较多未聚合明细，完整数据已保存为 CSV 文件"
+            "（见各场景 dataset_file.file_path，并已注入 code_interpreter 的 ASK_DATA_FILES / LATEST_ASK_DATA_FILE）。"
+            "请作为数据助手，结合用户问题与实际字段自主规划有价值的业务指标"
+            "（如总量、金额汇总、阶段/负责人/分类分布、TopN、空值或异常核对等）；"
+            "若 ontology_context_for_analysis 提供了已确认指标口径或已返回列的计算避坑禁忌，请严格遵守"
+            "（未给出官方指标时请围绕用户问题自主发挥），"
+            "立即调用 code_interpreter 读取 CSV 精确计算后再调用 terminate 输出分析结论。"
+            "严禁在思考中心算多行加总，严禁仅告知用户下载 CSV 而不做分析；不要用相同问题再次调用 ask_data_query。"
+        )
+    return view
+
+
+def _parse_decimal(value: Any) -> Decimal | None:
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip().replace(",", "")
+    if not text:
+        return None
+    try:
+        dec = Decimal(text)
+    except InvalidOperation:
+        return None
+    if not dec.is_finite():
+        return None
+    return dec
+
+
+def _format_decimal(value: Decimal) -> str:
+    quantized = value.quantize(Decimal("0.01")) if value != value.to_integral_value() else value
+    text = format(quantized, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def compute_deterministic_ask_data_summary(
+    ask_data_evidence: list[dict[str, Any]],
+    *,
+    max_direct_rows: int = DIRECT_FINALIZE_MAX_ROWS,
+) -> list[dict[str, Any]]:
+    """Compute exact fallback summary stats in Python if ReAct skipped code_interpreter."""
+    summaries: list[dict[str, Any]] = []
+    for result in ask_data_evidence:
+        if not isinstance(result, dict):
+            continue
+        for scene in result.get("scenes") or []:
+            if not isinstance(scene, dict):
+                continue
+            rows = scene.get("rows") or []
+            if (
+                scene.get("truncated")
+                or scene.get("is_aggregated")
+                or not isinstance(rows, list)
+                or len(rows) <= max_direct_rows
+            ):
+                continue
+            columns = [
+                col
+                for col in (scene.get("columns") or [])
+                if isinstance(col, dict) and col.get("key")
+            ]
+            col_keys = [str(col["key"]) for col in columns]
+            if not col_keys and isinstance(rows[0], dict):
+                col_keys = [str(k) for k in rows[0].keys()]
+            labels = {
+                str(col["key"]): str(col.get("label") or col["key"])
+                for col in columns
+            }
+            numeric_stats: dict[str, dict[str, Any]] = {}
+            categorical_stats: dict[str, dict[str, Any]] = {}
+            total_rows = len(rows)
+
+            for key in col_keys:
+                values = [row.get(key) for row in rows if isinstance(row, dict)]
+                non_null = [v for v in values if v is not None and str(v).strip() != ""]
+                null_count = total_rows - len(non_null)
+                if not non_null:
+                    categorical_stats[key] = {
+                        "label": labels.get(key, key),
+                        "non_null_count": 0,
+                        "null_count": null_count,
+                        "distinct_count": 0,
+                        "top_values": [],
+                    }
+                    continue
+
+                parsed_nums: list[Decimal] = []
+                if not _NON_METRIC_NUMERIC_NAME_RE.search(key):
+                    for v in non_null:
+                        dec = _parse_decimal(v)
+                        if dec is not None:
+                            parsed_nums.append(dec)
+
+                if parsed_nums and len(parsed_nums) >= max(1, int(len(non_null) * 0.8)):
+                    total_sum = sum(parsed_nums, Decimal("0"))
+                    avg_val = total_sum / Decimal(len(parsed_nums))
+                    numeric_stats[key] = {
+                        "label": labels.get(key, key),
+                        "non_null_count": len(parsed_nums),
+                        "null_count": total_rows - len(parsed_nums),
+                        "zero_count": sum(1 for d in parsed_nums if d == 0),
+                        "positive_count": sum(1 for d in parsed_nums if d > 0),
+                        "negative_count": sum(1 for d in parsed_nums if d < 0),
+                        "sum": _format_decimal(total_sum),
+                        "min": _format_decimal(min(parsed_nums)),
+                        "max": _format_decimal(max(parsed_nums)),
+                        "avg": _format_decimal(avg_val),
+                    }
+                else:
+                    counter = Counter(str(v).strip() for v in non_null)
+                    distinct_count = len(counter)
+                    max_cat_distinct = max(25, total_rows // 2)
+                    if distinct_count <= max_cat_distinct:
+                        categorical_stats[key] = {
+                            "label": labels.get(key, key),
+                            "non_null_count": len(non_null),
+                            "null_count": null_count,
+                            "distinct_count": distinct_count,
+                            "top_values": [
+                                {"value": val, "count": cnt}
+                                for val, cnt in counter.most_common(10)
+                            ],
+                        }
+
+            summaries.append(
+                {
+                    "query_id": result.get("query_id"),
+                    "scene_id": scene.get("scene_id"),
+                    "scene_name": scene.get("scene_name"),
+                    "row_count": total_rows,
+                    "truncated": False,
+                    "dataset_file": (scene.get("dataset_file") or {}).get("file_path"),
+                    "numeric_columns": numeric_stats,
+                    "categorical_columns": categorical_stats,
+                    "note": "以下指标由系统基于完整返回记录精确计算（非空值统计，空值未按 0 处理）。",
+                }
+            )
+    return summaries
 
 
 def _capability_items(principal: AskDataPrincipal) -> list[dict[str, Any]]:
@@ -63,7 +471,10 @@ def ask_data_capability_summary(
     items = _capability_items(principal)
     if not items:
         return "当前用户没有可用的已发布业务问数场景。"
-    lines = ["可用业务问数场景介绍（只能通过 ask_data_query 查询）："]
+    lines = [
+        "可用业务问数场景介绍（只能通过 ask_data_query 查询；"
+        "ask_data_query 支持单次自动路由并并行查询多个相关场景）："
+    ]
     for item in items:
         introduction = str(item.get("description") or "").strip()
         lines.append(
@@ -180,16 +591,19 @@ def make_ask_data_tools(
 
     @tool(
         description=(
-            "查询已授权的业务数据场景。仅用于业务指标、统计、合同、项目、"
-            "部门和时间维度等问题。查询条件只接受自然语言，禁止传入 SQL、"
+            "查询已授权的业务数据场景（支持单次自动路由并并行查询多个相关场景）。"
+            "仅用于业务指标、统计、合同、项目、部门和时间维度等问题。"
+            "当用户问题跨多个业务场景或维度时，必须合并为一条完整的自然语言问题在单次调用中传入，"
+            "勿按场景拆分为多次串行调用。查询条件只接受自然语言，禁止传入 SQL、"
             "数据源、表名、字段名、视图名或 Snapshot。"
         ),
         args={
             "question": {
                 "type": "string",
                 "description": (
-                    "自然语言业务问题。必须使用 question 作为参数名；禁止传入 "
-                    "SQL、表名、字段名、数据源名或 Snapshot ID。"
+                    "完整的自然语言业务问题（若涉及多个业务场景/维度，请在同一问题中一并描述，"
+                    "系统会自动并行路由并查询所有匹配场景）。必须使用 question 作为参数名；"
+                    "禁止传入 SQL、表名、字段名、数据源名或 Snapshot ID。"
                 ),
                 "required": True,
             },
@@ -553,6 +967,7 @@ def make_ask_data_tools(
 
         payload["call_id"] = call_id
         clarification = payload.get("clarification")
+        materialized_datasets: list[dict[str, Any]] = []
         if payload.get("status") == "clarification_required" and clarification:
             react_state["ask_data_pending_query_id"] = payload.get("query_id")
             await call_stream_callback(
@@ -565,7 +980,23 @@ def make_ask_data_tools(
                 evidence = _build_main_agent_result(
                     payload, normalized_question, principal=principal
                 )
-                content = _encode_main_agent_result(evidence, max_result_tokens)
+                materialized_datasets = _materialize_ask_data_datasets(
+                    evidence, react_state.get("conv_id")
+                )
+                if materialized_datasets:
+                    existing_datasets = [
+                        item
+                        for item in (react_state.get("ask_data_datasets") or [])
+                        if isinstance(item, dict)
+                    ]
+                    new_paths = {ds["file_path"] for ds in materialized_datasets}
+                    react_state["ask_data_datasets"] = [
+                        item
+                        for item in existing_datasets
+                        if item.get("file_path") not in new_paths
+                    ] + materialized_datasets
+                agent_view = _prepare_agent_observation_evidence(evidence)
+                content = _encode_main_agent_result(agent_view, max_result_tokens)
                 react_state.setdefault("ask_data_evidence", {})[call_id] = evidence
                 if reply_after_query is True:
                     react_state["ask_data_reply_call_id"] = call_id
@@ -586,8 +1017,54 @@ def make_ask_data_tools(
                         error={"code": type(exc).__name__, "message": content},
                     )
         else:
-            error = (payload.get("errors") or [{}])[0]
-            content = error.get("message") or "业务查询未能完成。"
+            errors_list = [e for e in (payload.get("errors") or []) if isinstance(e, dict)]
+            too_broad_err = next((e for e in errors_list if e.get("code") == "QUERY_TOO_BROAD"), None)
+            timeout_err = next(
+                (
+                    e
+                    for e in errors_list
+                    if e.get("code") in {"QUERY_TIMEOUT", "AGENT_TIMEOUT", "QUERY_TOTAL_TIMEOUT"}
+                ),
+                None,
+            )
+            if too_broad_err is not None:
+                content = json.dumps(
+                    {
+                        "status": "blocked_query_too_broad",
+                        "query_id": payload.get("query_id"),
+                        "call_id": call_id,
+                        "code": "QUERY_TOO_BROAD",
+                        "message": too_broad_err.get("message"),
+                        "estimated_rows": too_broad_err.get("estimated_rows"),
+                        "threshold": too_broad_err.get("threshold"),
+                        "suggestions": too_broad_err.get("suggestions") or [],
+                        "next_action": (
+                            "本次明细查询预计数据量超过安全上限（10,000 行），已被系统保护性阻断以防止拖垮数据库或截断失真。"
+                            "禁止原样重试同一条明细查询："
+                            "1) 如果用户希望了解整体情况或核心指标，请立即改用汇总统计问题（如按部门、时间、类型分组统计总数和总额）重新调用 ask_data_query；"
+                            "2) 如果用户明确需要看明细，请直接向用户说明预估数据量并给出缩小范围、改查汇总或查看前 100 条样例的具体建议。"
+                        ),
+                    },
+                    ensure_ascii=False,
+                )
+            elif timeout_err is not None:
+                content = json.dumps(
+                    {
+                        "status": "query_timeout",
+                        "query_id": payload.get("query_id"),
+                        "call_id": call_id,
+                        "code": timeout_err.get("code"),
+                        "message": timeout_err.get("message") or "数据库查询超时已被熔断。",
+                        "next_action": (
+                            "本次数据库查询超时已被安全熔断。禁止原样重试相同查询；"
+                            "请改用带明确筛选条件或按维度汇总的更轻量问题重新查询，或向用户建议缩小查询范围。"
+                        ),
+                    },
+                    ensure_ascii=False,
+                )
+            else:
+                error = errors_list[0] if errors_list else {}
+                content = error.get("message") or "业务查询未能完成。"
 
         if (
             formatting_started is not None
@@ -628,7 +1105,13 @@ def make_ask_data_tools(
             "query",
             status=query_status,
             title=(
-                "业务问数失败"
+                "查询数据量过大，已保护性阻断"
+                if query_status == "failed"
+                and any(
+                    isinstance(e, dict) and e.get("code") == "QUERY_TOO_BROAD"
+                    for e in (payload.get("errors") or [])
+                )
+                else "业务问数失败"
                 if query_status == "failed"
                 else "需要补充查询条件"
                 if payload.get("status") == "clarification_required"
@@ -648,10 +1131,24 @@ def make_ask_data_tools(
             else None,
         )
         await call_stream_callback("ask_data.result", payload)
-        return json.dumps(
-            {"chunks": [{"output_type": "text", "content": content}]},
-            ensure_ascii=False,
-        )
+        chunks: list[dict[str, Any]] = [{"output_type": "text", "content": content}]
+        for ds in materialized_datasets:
+            chunks.append(
+                {
+                    "output_type": "file",
+                    "content": {
+                        "name": ds["file_name"],
+                        "file_path": ds["file_path"],
+                        "size": ds["size_bytes"],
+                        "row_count": ds["row_count"],
+                        "column_count": ds["column_count"],
+                        "scene_name": ds["scene_name"],
+                        "truncated": ds["truncated"],
+                        "dataset_id": ds["dataset_id"],
+                    },
+                }
+            )
+        return json.dumps({"chunks": chunks}, ensure_ascii=False)
 
     # Do not expose `query` in the public tool schema.  This parser is an
     # execution-time compatibility shim for older prompts/model outputs only.
@@ -959,6 +1456,7 @@ def _build_main_agent_result(
                 "status": item.get("status"),
                 "row_count": item.get("row_count"),
                 "truncated": item.get("truncated"),
+                "is_aggregated": _scene_is_aggregated(item),
                 "data_caliber": item.get("sql_explanation"),
                 "time_basis": item.get("time_basis"),
                 "time_range": item.get("time_range"),
@@ -1008,12 +1506,20 @@ def _build_main_agent_result(
     }
     if result_lineage:
         ontology_kwargs["result_lineage"] = result_lineage
-    ontology_context = _active_ontology_analysis_context(question, **ontology_kwargs)
+    plan_ontology_context: str | None = None
+    if _active_ontology_analysis_context is _DEFAULT_ACTIVE_ONTOLOGY_CONTEXT_FN:
+        ontology_context, plan_ontology_context = _active_ontology_contexts_for_stages(
+            question, **ontology_kwargs
+        )
+    else:
+        ontology_context = _active_ontology_analysis_context(question, **ontology_kwargs)
     has_data_caliber = any(
         isinstance(scene.get("data_caliber"), dict) for scene in compact["scenes"]
     )
     if ontology_context:
         compact["ontology_context_for_analysis"] = ontology_context
+    if plan_ontology_context is not None:
+        compact["_ontology_context_for_planning"] = plan_ontology_context
     if ontology_context or has_data_caliber:
         compact["analysis_guidance_for_final_answer"] = (
             _ASK_DATA_RESULT_ANALYSIS_GUIDANCE
@@ -1024,7 +1530,10 @@ def _build_main_agent_result(
 def _encode_main_agent_result(
     evidence: dict[str, Any], max_result_tokens: int | None
 ) -> str:
-    compact = {**evidence, "scenes": [dict(scene) for scene in evidence["scenes"]]}
+    compact = {
+        **{k: v for k, v in evidence.items() if k != "_ontology_context_for_planning"},
+        "scenes": [dict(scene) for scene in evidence["scenes"]],
+    }
     ontology_context = compact.get("ontology_context_for_analysis")
     max_chars = max(1024, int(max_result_tokens or 0) * 4)
     if not max_result_tokens:
@@ -1116,6 +1625,54 @@ def _encode_main_agent_result(
     return json.dumps(minimal, ensure_ascii=False, default=str)
 
 
+def _active_ontology_contexts_for_stages(
+    question: str | None,
+    *,
+    scene_ids: list[str] | None = None,
+    principal: AskDataPrincipal | None = None,
+    result_columns: list[dict[str, Any]] | None = None,
+    result_lineage: list[dict[str, Any]] | None = None,
+    result_profiles: list[dict[str, Any]] | None = None,
+) -> tuple[str, str]:
+    """Fetch active Ontology snapshot once and render both Stage 3 (analyze) and Stage 1 (plan) views."""
+    try:
+        from dbgpt_app.scene.ask_data.api.ontology import get_ontology_service
+        from dbgpt_app.scene.ask_data.ontology.analysis_service import (
+            OntologyAnalysisService,
+        )
+
+        authorized = sorted(principal.scene_ids) if principal is not None else []
+        is_admin = principal.is_platform_admin if principal is not None else False
+        ontology_service = get_ontology_service()
+        ontology_snapshot, retrieval_source = ontology_service.analysis_snapshot_with_source(
+            scene_ids=scene_ids,
+            result_columns=result_columns,
+            result_lineage=result_lineage,
+            result_profiles=result_profiles,
+            authorized_scene_ids=authorized,
+            is_platform_admin=is_admin,
+        )
+        analysis_svc = OntologyAnalysisService()
+        common_kwargs = {
+            "scene_ids": scene_ids,
+            "authorized_scene_ids": authorized,
+            "is_platform_admin": is_admin,
+            "result_columns": result_columns,
+            "result_lineage": result_lineage,
+            "result_profiles": result_profiles,
+            "retrieval_source": retrieval_source,
+        }
+        analyze_ctx = analysis_svc.render(
+            ontology_snapshot, question, stage="analyze", **common_kwargs
+        )
+        plan_ctx = analysis_svc.render(
+            ontology_snapshot, question, stage="plan", **common_kwargs
+        )
+        return analyze_ctx, plan_ctx
+    except Exception:
+        return "", ""
+
+
 def _active_ontology_analysis_context(
     question: str | None,
     *,
@@ -1125,42 +1682,18 @@ def _active_ontology_analysis_context(
     result_lineage: list[dict[str, Any]] | None = None,
     result_profiles: list[dict[str, Any]] | None = None,
 ) -> str:
-    try:
-        from dbgpt_app.scene.ask_data.api.ontology import get_ontology_service
-        from dbgpt_app.scene.ask_data.ontology.analysis_service import (
-            OntologyAnalysisService,
-        )
+    analyze_ctx, _ = _active_ontology_contexts_for_stages(
+        question,
+        scene_ids=scene_ids,
+        principal=principal,
+        result_columns=result_columns,
+        result_lineage=result_lineage,
+        result_profiles=result_profiles,
+    )
+    return analyze_ctx
 
-        ontology_service = get_ontology_service()
-        ontology_snapshot, retrieval_source = ontology_service.analysis_snapshot_with_source(
-            scene_ids=scene_ids,
-            result_columns=result_columns,
-            result_lineage=result_lineage,
-            result_profiles=result_profiles,
-            authorized_scene_ids=(
-                sorted(principal.scene_ids) if principal is not None else []
-            ),
-            is_platform_admin=(
-                principal.is_platform_admin if principal is not None else False
-            ),
-        )
-        return OntologyAnalysisService().render(
-            ontology_snapshot,
-            question,
-            scene_ids=scene_ids,
-            authorized_scene_ids=(
-                sorted(principal.scene_ids) if principal is not None else []
-            ),
-            is_platform_admin=(
-                principal.is_platform_admin if principal is not None else False
-            ),
-            result_columns=result_columns,
-            result_lineage=result_lineage,
-            result_profiles=result_profiles,
-            retrieval_source=retrieval_source,
-        )
-    except Exception:
-        return ""
+
+_DEFAULT_ACTIVE_ONTOLOGY_CONTEXT_FN = _active_ontology_analysis_context
 
 
 async def reply_to_ask_data_query(

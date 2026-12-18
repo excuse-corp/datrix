@@ -31,6 +31,7 @@ class Neo4jOntologyReader:
         scene_snapshot_ids: list[str] | None = None,
         semantic_keys: list[str] | None = None,
         field_refs: list[str] | None = None,
+        authorized_scene_ids: list[str] | None = None,
     ) -> OntologySnapshot:
         if not snapshot_id:
             raise Neo4jOntologyError("本体快照 ID 不能为空。")
@@ -62,6 +63,9 @@ class Neo4jOntologyReader:
             ]
             keys = [str(item) for item in (semantic_keys or []) if str(item)]
             refs = [str(item) for item in (field_refs or []) if str(item)]
+            authorized_scenes = [
+                str(item) for item in (authorized_scene_ids or []) if str(item)
+            ]
             with driver.session(database=self.store.config.database) as session:
                 if not scenes and not scene_snapshots and not keys and not refs:
                     full_record = session.run(
@@ -202,18 +206,88 @@ class Neo4jOntologyReader:
                             )
                             for row in path_records:
                                 _put_node(nodes_by_id, row["path"] or {})
-                    else:
+                    # Channel B: Scene-scoped entity, relation, dimension, and
+                    # analysis_rule subgraph. Runs even when matched_metrics is empty
+                    # (e.g. detail queries or scenes without declared metrics) so
+                    # post-query analysis still gets business entities and guardrails.
+                    if scenes:
                         scene_records = session.run(
-                        """
-                        MATCH (scene:OntologyObject {snapshot_id: $snapshot_id})
-                        WHERE scene.object_type = 'scene' AND scene.object_id IN $scene_ids
-                        RETURN properties(scene) AS scene
-                        """,
-                        snapshot_id=snapshot_id,
-                        scene_ids=scenes,
+                            """
+                            MATCH (scene:OntologyObject {snapshot_id: $snapshot_id})
+                            WHERE scene.object_type = 'scene' AND scene.object_id IN $scene_ids
+                            RETURN properties(scene) AS scene
+                            """,
+                            snapshot_id=snapshot_id,
+                            scene_ids=scenes,
                         )
                         for row in scene_records:
                             _put_node(nodes_by_id, row["scene"] or {})
+
+                        entity_records = session.run(
+                            """
+                            MATCH (ent:OntologyObject {snapshot_id: $snapshot_id, object_type: 'entity'})
+                            WHERE any(s IN coalesce(ent.source_scene_ids, []) WHERE s IN $scene_ids)
+                              AND (size($authorized_scene_ids) = 0
+                                   OR all(s IN coalesce(ent.source_scene_ids, [])
+                                          WHERE s IN $authorized_scene_ids))
+                            RETURN properties(ent) AS entity
+                            """,
+                            snapshot_id=snapshot_id,
+                            scene_ids=scenes,
+                            authorized_scene_ids=authorized_scenes,
+                        )
+                        scene_entity_ids: set[str] = set()
+                        for row in entity_records:
+                            entity_props = row["entity"] or {}
+                            _put_node(nodes_by_id, entity_props)
+                            if entity_props.get("object_id"):
+                                scene_entity_ids.add(str(entity_props["object_id"]))
+
+                        if scene_entity_ids:
+                            rel_records = session.run(
+                                """
+                                MATCH (a:OntologyObject {snapshot_id: $snapshot_id})
+                                  -[r:RELATED_TO {snapshot_id: $snapshot_id}]->
+                                  (b:OntologyObject {snapshot_id: $snapshot_id})
+                                WHERE a.object_id IN $entity_ids
+                                  AND b.object_id IN $entity_ids
+                                RETURN properties(r) AS relation,
+                                       a.object_id AS start_id,
+                                       b.object_id AS end_id
+                                """,
+                                snapshot_id=snapshot_id,
+                                entity_ids=sorted(scene_entity_ids),
+                            )
+                            for row in rel_records:
+                                relation = dict(row["relation"] or {})
+                                relation["source_id"] = row["start_id"]
+                                relation["target_id"] = row["end_id"]
+                                _put_edge(edges_by_id, relation)
+
+                        analysis_records = session.run(
+                            """
+                            MATCH (analysis_node:OntologyObject {snapshot_id: $snapshot_id})
+                            WHERE analysis_node.object_type IN ['analysis_dimension', 'analysis_rule']
+                              AND (
+                                  any(s IN coalesce(analysis_node.source_scene_ids, []) WHERE s IN $scene_ids)
+                                  OR (size($entity_ids) > 0 AND EXISTS {
+                                      MATCH (analysis_node)-[:APPLIES_TO_ENTITY {snapshot_id: $snapshot_id}]->(e:OntologyObject {snapshot_id: $snapshot_id})
+                                      WHERE e.object_id IN $entity_ids
+                                  })
+                              )
+                              AND (size($authorized_scene_ids) = 0
+                                   OR (size(coalesce(analysis_node.source_scene_ids, [])) > 0
+                                       AND all(s IN coalesce(analysis_node.source_scene_ids, [])
+                                               WHERE s IN $authorized_scene_ids)))
+                            RETURN properties(analysis_node) AS node
+                            """,
+                            snapshot_id=snapshot_id,
+                            scene_ids=scenes,
+                            entity_ids=sorted(scene_entity_ids),
+                            authorized_scene_ids=authorized_scenes,
+                        )
+                        for row in analysis_records:
+                            _put_node(nodes_by_id, row["node"] or {})
             nodes = [_node(item) for item in nodes_by_id.values()]
             edges = [_edge(item) for item in edges_by_id.values()]
             graph = {
@@ -282,6 +356,8 @@ def _node(item: dict[str, Any]) -> dict[str, Any]:
         data = {}
     if item.get("source_scene_ids") and "source_scenes" not in data:
         data["source_scenes"] = item["source_scene_ids"]
+    if item.get("bound_fields") and "bound_fields" not in data:
+        data["bound_fields"] = list(item["bound_fields"])
     if item.get("status") and "status" not in data:
         data["status"] = item["status"]
     for key in (

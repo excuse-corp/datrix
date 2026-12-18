@@ -8,7 +8,10 @@ without inventing business metrics or changing the source graph semantics.
 
 from __future__ import annotations
 
+import re
 from typing import Any
+
+from .markdown import extract_analysis_rule_scope
 
 _ANALYSIS_NODE_TYPES = {
     "rule",
@@ -91,6 +94,7 @@ def normalize_ontology_graph(
     ontology_id: str,
     revision: int,
     source_scene_snapshots: list[dict[str, Any]] | None = None,
+    scene_fields_by_scene: dict[str, set[str]] | None = None,
 ) -> dict[str, Any]:
     """Build a stable, layer-aware write manifest.
 
@@ -104,6 +108,28 @@ def normalize_ontology_graph(
     edges = graph.get("edges") or []
     normalized_nodes: list[dict[str, Any]] = []
     node_ids: set[str] = set()
+    node_scenes_by_id: dict[str, list[str]] = {}
+    for raw_node in nodes:
+        raw_id = str(raw_node.get("id") or "")
+        if raw_id:
+            scenes_for_raw = _source_scenes(raw_node)
+            if scenes_for_raw:
+                node_scenes_by_id[raw_id] = scenes_for_raw
+    # Also include scenes referenced by source_metric_refs on metrics
+    for raw_node in nodes:
+        if str(raw_node.get("type") or "") != "metric":
+            continue
+        raw_id = str(raw_node.get("id") or "")
+        ref_scenes = {
+            str(ref.get("scene_id"))
+            for ref in ((raw_node.get("data") or {}).get("source_metric_refs") or [])
+            if isinstance(ref, dict) and ref.get("scene_id")
+        }
+        if raw_id and ref_scenes:
+            merged = sorted(set(node_scenes_by_id.get(raw_id, [])) | ref_scenes)
+            node_scenes_by_id[raw_id] = merged
+
+    derived_applies_targets: list[tuple[str, list[str], list[str]]] = []
 
     def add_node(node: dict[str, Any], *, object_type: str | None = None) -> None:
         object_id = str(node.get("id") or "")
@@ -111,7 +137,54 @@ def normalize_ontology_graph(
             return
         node_type = object_type or str(node.get("type") or "")
         layer = _node_layer(node_type)
-        data = node.get("data") or {}
+        data = dict(node.get("data") or {})
+        description = str(node.get("description") or "")
+        source_scene_ids = list(node_scenes_by_id.get(object_id) or _source_scenes(node))
+
+        if node_type == "analysis_rule":
+            raw_guidance = str(data.get("guidance") or description)
+            cleaned_guidance, parsed_entities, parsed_metrics = extract_analysis_rule_scope(
+                raw_guidance
+            )
+            applies_entities = list(data.get("applies_to_entities") or []) or parsed_entities
+            applies_metrics = list(data.get("applies_to_metrics") or []) or parsed_metrics
+            if cleaned_guidance and cleaned_guidance != raw_guidance:
+                data["guidance"] = cleaned_guidance
+                if description == raw_guidance:
+                    description = cleaned_guidance
+            if applies_entities:
+                data["applies_to_entities"] = applies_entities
+            if applies_metrics:
+                data["applies_to_metrics"] = applies_metrics
+            derived_applies_targets.append((object_id, applies_entities, applies_metrics))
+            derived_scenes: set[str] = set(source_scene_ids)
+            for target_id in (*applies_entities, *applies_metrics):
+                derived_scenes.update(node_scenes_by_id.get(target_id, []))
+            source_scene_ids = sorted(derived_scenes)
+        elif node_type == "analysis_dimension":
+            applicable_entities = list(data.get("applicable_entities") or [])
+            applicable_metrics = list(data.get("applicable_metrics") or [])
+            derived_applies_targets.append(
+                (object_id, applicable_entities, applicable_metrics)
+            )
+            derived_scenes = set(source_scene_ids)
+            for target_id in (*applicable_entities, *applicable_metrics):
+                derived_scenes.update(node_scenes_by_id.get(target_id, []))
+            source_scene_ids = sorted(derived_scenes)
+        elif node_type == "entity":
+            bound_fields = _resolve_entity_bound_fields(
+                object_id=object_id,
+                description=description,
+                data=data,
+                source_scenes=source_scene_ids,
+                scene_fields_by_scene=scene_fields_by_scene,
+            )
+            if bound_fields:
+                data["bound_fields"] = bound_fields
+
+        if source_scene_ids:
+            node_scenes_by_id[object_id] = source_scene_ids
+
         properties = {
             "snapshot_id": snapshot_id,
             "ontology_id": ontology_id,
@@ -121,12 +194,14 @@ def normalize_ontology_graph(
             "layer": layer,
             "name": str(node.get("name") or object_id),
             "aliases": list(node.get("aliases") or []),
-            "description": str(node.get("description") or ""),
+            "description": description,
             "data_json": _json_value(data),
             "provenance_json": _json_value(node.get("provenance") or []),
-            "source_scene_ids": _source_scenes(node),
+            "source_scene_ids": source_scene_ids,
             "status": str(data.get("status") or "candidate"),
         }
+        if node_type == "entity" and data.get("bound_fields"):
+            properties["bound_fields"] = list(data["bound_fields"])
         for field in (
             "scene_id",
             "scene_snapshot_id",
@@ -175,7 +250,7 @@ def normalize_ontology_graph(
             {
                 "id": scene_id,
                 "type": "scene",
-                "name": scene_id,
+                "name": str(ref.get("scene_name") or scene_id),
                 "data": {"source_scene": scene_id},
                 "provenance": [{"scene_id": scene_id}],
             }
@@ -282,6 +357,7 @@ def normalize_ontology_graph(
 
     # Preserve all explicitly authored/compiled graph edges.
     binding_edges: list[tuple[str, str, str, dict[str, Any], list[dict[str, Any]]]] = []
+    seen_typed_edges: set[tuple[str, str, str]] = set()
     for edge in edges:
         relation_id = str(edge.get("id") or "")
         source = str(edge.get("source") or "")
@@ -291,6 +367,12 @@ def normalize_ontology_graph(
             continue
         edge_data = edge.get("data") or {}
         provenance = edge.get("provenance") or []
+        edge_scenes = _source_scenes(edge)
+        if not edge_scenes:
+            edge_scenes = sorted(
+                set(node_scenes_by_id.get(source, []))
+                | set(node_scenes_by_id.get(target, []))
+            )
         add_edge(
             relation_id,
             source,
@@ -299,10 +381,43 @@ def normalize_ontology_graph(
             name=str(edge.get("name") or edge_type),
             data=edge_data,
             provenance=provenance,
-            source_scene_ids=_source_scenes(edge),
+            source_scene_ids=edge_scenes,
         )
+        seen_typed_edges.add((source, target, edge_type))
         if edge_type == "scene_binding":
             binding_edges.append((source, target, relation_id, edge_data, provenance))
+
+    # Materialize APPLIES_TO_ENTITY / APPLIES_TO_METRIC links so analysis dimensions
+    # and analysis rules are connected to their target objects in Neo4j.
+    for source_id, entity_targets, metric_targets in derived_applies_targets:
+        for entity_id in entity_targets:
+            if (
+                entity_id in node_ids
+                and (source_id, entity_id, "applies_to_entity") not in seen_typed_edges
+            ):
+                add_edge(
+                    f"applies_to_entity_{source_id}_{entity_id}",
+                    source_id,
+                    entity_id,
+                    "applies_to_entity",
+                    name="适用实体",
+                    source_scene_ids=node_scenes_by_id.get(entity_id, []),
+                )
+                seen_typed_edges.add((source_id, entity_id, "applies_to_entity"))
+        for metric_id in metric_targets:
+            if (
+                metric_id in node_ids
+                and (source_id, metric_id, "applies_to_metric") not in seen_typed_edges
+            ):
+                add_edge(
+                    f"applies_to_metric_{source_id}_{metric_id}",
+                    source_id,
+                    metric_id,
+                    "applies_to_metric",
+                    name="适用指标",
+                    source_scene_ids=node_scenes_by_id.get(metric_id, []),
+                )
+                seen_typed_edges.add((source_id, metric_id, "applies_to_metric"))
 
     # Add governance objects around explicit scene bindings and scene snapshots.
     for scene_id, scene_snapshot_object_id in snapshot_node_by_scene.items():
@@ -485,6 +600,106 @@ def _source_scenes(item: dict[str, Any]) -> list[str]:
         if isinstance(entry, dict) and entry.get("scene_id"):
             values.add(str(entry["scene_id"]))
     return sorted(values)
+
+
+_BACKTICK_FIELD_RE = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*)`")
+_BARE_IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
+_SNAKE_FIELD_RE = re.compile(r"\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b")
+_NON_FIELD_PREFIXES = ("scene_", "ent_", "snap_", "onto_", "analysis_", "clarification_", "metric_")
+
+
+def _normalize_bound_fields(
+    raw_fields: Any, source_scenes: list[str]
+) -> list[str]:
+    if isinstance(raw_fields, str):
+        items = [part.strip() for part in re.split(r"[,，、;；\n]+", raw_fields) if part.strip()]
+    elif isinstance(raw_fields, (list, tuple, set)):
+        items = [str(part).strip() for part in raw_fields if str(part).strip()]
+    else:
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in items:
+        cleaned = raw.strip("`").strip()
+        if not cleaned:
+            continue
+        if ":" in cleaned and "." not in cleaned:
+            cleaned = cleaned.replace(":", ".", 1)
+        if "." not in cleaned and len(source_scenes) == 1:
+            cleaned = f"{source_scenes[0]}.{cleaned}"
+        if cleaned not in seen:
+            seen.add(cleaned)
+            result.append(cleaned)
+    return result
+
+
+def _resolve_entity_bound_fields(
+    *,
+    object_id: str,
+    description: str,
+    data: dict[str, Any],
+    source_scenes: list[str],
+    scene_fields_by_scene: dict[str, set[str]] | None,
+) -> list[str]:
+    explicit = _normalize_bound_fields(data.get("bound_fields"), source_scenes)
+    if explicit:
+        return explicit
+    evidence = str(data.get("evidence") or "")
+    combined_text = f"{description}\n{evidence}"
+    id_suffix = object_id.split(".")[-1]
+    if id_suffix.startswith("ent_"):
+        id_suffix = id_suffix[4:]
+    backtick_tokens = set(_BACKTICK_FIELD_RE.findall(combined_text))
+    result: list[str] = []
+    seen: set[str] = set()
+
+    if scene_fields_by_scene and source_scenes:
+        desc_tokens = set(_BARE_IDENT_RE.findall(description))
+        evidence_tokens = set(_BARE_IDENT_RE.findall(evidence))
+        for scene_id in source_scenes:
+            allowed = scene_fields_by_scene.get(scene_id) or set()
+            if not allowed:
+                continue
+            # Prefer exact id_suffix + description matches first so contrastive
+            # mentions in evidence (e.g. "don't confuse with X") don't pollute bindings.
+            if id_suffix and id_suffix in allowed and id_suffix not in desc_tokens:
+                # Entity id directly names the column (e.g. ent_line_department -> line_department)
+                matched = {id_suffix}
+            else:
+                matched = {
+                    token
+                    for token in (desc_tokens | ({id_suffix} if id_suffix else set()))
+                    if token in allowed
+                    and not (token == "id" and "id" not in backtick_tokens and id_suffix != "id")
+                }
+            if not matched:
+                matched = {
+                    token
+                    for token in evidence_tokens
+                    if token in allowed
+                    and not (token == "id" and "id" not in backtick_tokens and id_suffix != "id")
+                }
+            for token in sorted(matched):
+                qualified = f"{scene_id}.{token}"
+                if qualified not in seen:
+                    seen.add(qualified)
+                    result.append(qualified)
+        return result
+
+    # Fallback without DB schema: extract only explicit snake_case column identifiers
+    # from backticks or description text (never fabricating generic words).
+    candidates: list[str] = []
+    for token in _BACKTICK_FIELD_RE.findall(combined_text):
+        if "_" in token and token.lower() == token and not token.startswith(_NON_FIELD_PREFIXES):
+            candidates.append(token)
+    for token in _SNAKE_FIELD_RE.findall(description):
+        if not token.startswith(_NON_FIELD_PREFIXES):
+            candidates.append(token)
+    if id_suffix and "_" in id_suffix and id_suffix.lower() == id_suffix:
+        # Keep only when clearly referencing a column-like identifier in text
+        if id_suffix in combined_text:
+            candidates.append(id_suffix)
+    return _normalize_bound_fields(candidates, source_scenes)
 
 
 def _json_value(value: Any) -> str:

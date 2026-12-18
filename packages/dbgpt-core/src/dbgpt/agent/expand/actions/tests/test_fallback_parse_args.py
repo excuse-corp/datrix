@@ -46,6 +46,22 @@ class TestSingleParam:
 
 
 class TestMultiParam:
+    def test_dashboard_report_with_unescaped_inner_quotes(self):
+        raw = (
+            '{"dashboard_report": {"brief_delivery": true, "data": '
+            '{"meta": {"title": "项目报告", "note": '
+            '"统计范围包含"任博寒"的项目，共 5 条"}, '
+            '"kpi": {"label": "项目数", "value": {"metric": "total"}}}, '
+            '"calcs": {"rows": []}}, "title": "项目报告"}'
+        )
+
+        result = ReActAction._extract_html_interpreter_args(raw)
+
+        assert result["dashboard_report"]["data"]["meta"]["note"] == (
+            '统计范围包含"任博寒"的项目，共 5 条'
+        )
+        assert result["title"] == "项目报告"
+
     def test_title_first_html_second(self):
         resource = _make_resource(html_interpreter)
         raw = (

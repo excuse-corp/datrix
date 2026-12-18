@@ -1,7 +1,11 @@
 import { STORAGE_USERINFO_KEY } from '@/utils/constants/index';
 
 const useUser = () => {
-  return JSON.parse(localStorage.getItem(STORAGE_USERINFO_KEY) ?? '');
+  try {
+    return JSON.parse(window.localStorage.getItem(STORAGE_USERINFO_KEY) ?? 'null');
+  } catch {
+    return null;
+  }
 };
 
 export default useUser;

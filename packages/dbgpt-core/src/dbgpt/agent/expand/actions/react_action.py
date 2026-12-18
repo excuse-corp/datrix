@@ -296,11 +296,13 @@ class ReActAction(ToolAction):
 
     @staticmethod
     def _extract_html_interpreter_args(raw_input: str) -> Dict[str, Any]:
-        """Robust extraction for html_interpreter {"html": ..., "title": ...}.
+        """Parse html_interpreter arguments before falling back to HTML parsing.
 
         HTML content typically contains many double-quotes (class="...",
-        style="...") which break standard JSON parsing. This method uses
-        a reverse-search strategy:
+        style="...") and report text may quote names or phrases. Those can break
+        standard JSON parsing when the model omits escaping. Try parsing the
+        complete argument object after repairing inner quotes, then retain the
+        reverse-search fallback for raw HTML calls:
         1. Find the LAST occurrence of '"title"' followed by ':' (the actual
            JSON key, not an HTML <title> tag).
         2. Extract the title value from after that key.
@@ -311,6 +313,22 @@ class ReActAction(ToolAction):
             return {}
 
         raw = raw_input.strip()
+
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            return parsed
+
+        repaired = ReActAction._escape_unquoted_json_string_quotes(raw)
+        if repaired != raw:
+            try:
+                parsed = json.loads(repaired)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, dict):
+                return parsed
 
         # Step 1: Find the last occurrence of a title key pattern
         # Pattern: "title" : " (with optional quotes and whitespace)
@@ -384,6 +402,45 @@ class ReActAction(ToolAction):
         if html_content:
             return {"html": html_content, "title": title_value}
         return {}
+
+    @staticmethod
+    def _escape_unquoted_json_string_quotes(raw: str) -> str:
+        """Escape quotes inside JSON strings when they do not end a value."""
+        repaired: list[str] = []
+        in_string = False
+        escaped = False
+
+        for index, character in enumerate(raw):
+            if not in_string:
+                repaired.append(character)
+                if character == '"':
+                    in_string = True
+                continue
+
+            if escaped:
+                repaired.append(character)
+                escaped = False
+                continue
+
+            if character == "\\":
+                repaired.append(character)
+                escaped = True
+                continue
+
+            if character == '"':
+                next_index = index + 1
+                while next_index < len(raw) and raw[next_index].isspace():
+                    next_index += 1
+                if next_index == len(raw) or raw[next_index] in ",:}]":
+                    repaired.append(character)
+                    in_string = False
+                else:
+                    repaired.append('\\"')
+                continue
+
+            repaired.append(character)
+
+        return "".join(repaired)
 
     async def _do_run(
         self,

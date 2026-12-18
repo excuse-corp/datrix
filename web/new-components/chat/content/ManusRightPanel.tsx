@@ -60,7 +60,18 @@ const resolveHtmlImageUrls = (html: string): string => {
 };
 
 export interface ExecutionOutput {
-  output_type: 'code' | 'text' | 'markdown' | 'table' | 'chart' | 'json' | 'error' | 'thought' | 'html' | 'image';
+  output_type:
+    | 'code'
+    | 'text'
+    | 'markdown'
+    | 'table'
+    | 'chart'
+    | 'json'
+    | 'error'
+    | 'thought'
+    | 'html'
+    | 'image'
+    | 'file';
   content: any;
   timestamp?: number;
 }
@@ -88,6 +99,7 @@ export interface ManusRightPanelProps {
   isCollapsed?: boolean;
   artifacts?: ArtifactItem[];
   onArtifactClick?: (artifact: ArtifactItem) => void;
+  onArtifactDownload?: (artifact: ArtifactItem) => void;
   /** Controlled panel view — when provided, overrides internal state */
   panelView?: PanelView;
   /** Callback when panel view changes (for lifting state) */
@@ -106,7 +118,14 @@ export interface ManusRightPanelProps {
   isSummaryStreaming?: boolean;
 }
 
-export type PanelView = 'execution' | 'files' | 'html-preview' | 'image-preview' | 'skill-preview' | 'summary';
+export type PanelView =
+  | 'execution'
+  | 'files'
+  | 'html-preview'
+  | 'image-preview'
+  | 'csv-preview'
+  | 'skill-preview'
+  | 'summary';
 
 // Get icon for step type
 const getStepTypeIcon = (type: StepType) => {
@@ -335,6 +354,18 @@ const FileListItem: React.FC<{ artifact: ArtifactItem; onClick?: () => void }> =
         <div className='text-sm font-medium text-gray-800 dark:text-gray-200 truncate'>{artifact.name}</div>
         <div className='text-[11px] text-gray-400 dark:text-gray-500 flex items-center gap-1.5 mt-0.5'>
           <span>{getArtifactTypeLabel(artifact.type)}</span>
+          {artifact.rowCount != null && (
+            <>
+              <span className='text-gray-300 dark:text-gray-600'>·</span>
+              <span>{artifact.rowCount.toLocaleString()} 行</span>
+            </>
+          )}
+          {artifact.truncated && (
+            <>
+              <span className='text-gray-300 dark:text-gray-600'>·</span>
+              <span className='text-amber-500'>已截断</span>
+            </>
+          )}
           {artifact.size != null && (
             <>
               <span className='text-gray-300 dark:text-gray-600'>·</span>
@@ -355,8 +386,181 @@ const FileListItem: React.FC<{ artifact: ArtifactItem; onClick?: () => void }> =
 
 FileListItem.displayName = 'FileListItem';
 
+const isCsvArtifact = (artifact?: ArtifactItem | null): boolean => {
+  if (!artifact || artifact.type !== 'file') return false;
+  const name = String(artifact.name || '').toLowerCase();
+  const filePath = String(
+    artifact.filePath || artifact.content?.file_path || artifact.content?.path || '',
+  ).toLowerCase();
+  return name.endsWith('.csv') || filePath.endsWith('.csv');
+};
+
+interface CsvPreviewPayload {
+  file_name: string;
+  columns: string[];
+  rows: Record<string, string>[];
+  page: number;
+  page_size: number;
+  total_rows: number;
+  size_bytes: number;
+}
+
+const CsvPreviewPanel: React.FC<{
+  artifact: ArtifactItem;
+  onDownload?: (artifact: ArtifactItem) => void;
+}> = memo(({ artifact, onDownload }) => {
+  const filePath = String(artifact.filePath || artifact.content?.file_path || artifact.content?.path || '');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [previewData, setPreviewData] = useState<CsvPreviewPayload | null>(null);
+
+  useEffect(() => {
+    setPage(1);
+  }, [artifact.id, filePath]);
+
+  useEffect(() => {
+    if (!filePath) {
+      setError('未找到可预览的 CSV 文件路径');
+      setPreviewData(null);
+      return;
+    }
+    const controller = new AbortController();
+    setLoading(true);
+    setError(null);
+    const base = process.env.API_BASE_URL || '';
+    const url = `${base}/api/v1/agent/files/preview?file_path=${encodeURIComponent(filePath)}&page=${page}&page_size=${pageSize}`;
+    fetch(url, { credentials: 'include', signal: controller.signal })
+      .then(async resp => {
+        if (!resp.ok) {
+          const errBody = await resp.json().catch(() => ({}));
+          throw new Error(errBody?.detail || `预览加载失败 (${resp.status})`);
+        }
+        return resp.json() as Promise<CsvPreviewPayload>;
+      })
+      .then(data => {
+        setPreviewData(data);
+      })
+      .catch(err => {
+        if (err?.name === 'AbortError') return;
+        setError(err?.message || '预览加载失败');
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, [filePath, page, pageSize]);
+
+  const tableColumns = useMemo(
+    () =>
+      (previewData?.columns || []).map(col => ({
+        title: col,
+        dataIndex: col,
+        key: col,
+        ellipsis: { showTitle: true },
+        width: 160,
+        render: (val: any) =>
+          val === null || val === undefined || val === '' ? (
+            <span className='text-gray-400 dark:text-gray-600'>—</span>
+          ) : (
+            String(val)
+          ),
+      })),
+    [previewData?.columns],
+  );
+
+  const totalRows = previewData?.total_rows ?? artifact.rowCount ?? 0;
+  const colCount = previewData?.columns?.length ?? artifact.columnCount ?? 0;
+
+  return (
+    <div className='w-full h-full flex flex-col min-h-0'>
+      <div className='flex items-center justify-between gap-3 px-4 py-3 border-b border-gray-200 dark:border-gray-800 bg-gray-50/70 dark:bg-[#1a1b1e] flex-shrink-0'>
+        <div className='flex items-center gap-2.5 min-w-0'>
+          <div className='w-8 h-8 rounded-lg bg-emerald-50 dark:bg-emerald-900/30 flex items-center justify-center flex-shrink-0'>
+            <FileExcelOutlined className='text-emerald-600 dark:text-emerald-400 text-base' />
+          </div>
+          <div className='min-w-0'>
+            <div className='text-sm font-semibold text-gray-800 dark:text-gray-100 truncate'>
+              {artifact.sceneName || artifact.name}
+            </div>
+            <div className='text-[11px] text-gray-500 dark:text-gray-400 flex items-center gap-1.5 flex-wrap'>
+              <span>{totalRows.toLocaleString()} 行</span>
+              {colCount > 0 && (
+                <>
+                  <span>·</span>
+                  <span>{colCount} 列</span>
+                </>
+              )}
+              {artifact.truncated && (
+                <>
+                  <span>·</span>
+                  <span className='text-amber-500 font-medium'>样本已截断</span>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+        {onDownload && (
+          <Button
+            size='small'
+            icon={<DownloadOutlined />}
+            onClick={() => onDownload(artifact)}
+            className='flex-shrink-0'
+          >
+            下载 CSV
+          </Button>
+        )}
+      </div>
+
+      <div className='flex-1 min-h-0 overflow-auto p-4'>
+        {error ? (
+          <div className='rounded-lg border border-red-200 dark:border-red-900/50 bg-red-50 dark:bg-red-900/20 px-4 py-3 text-sm text-red-600 dark:text-red-400'>
+            {error}
+          </div>
+        ) : (
+          <Table
+            size='small'
+            loading={loading}
+            columns={tableColumns}
+            dataSource={previewData?.rows || []}
+            rowKey={(_row, idx) => `${page}-${idx}`}
+            scroll={{ x: 'max-content', y: 'calc(100vh - 280px)' }}
+            pagination={{
+              current: page,
+              pageSize,
+              total: totalRows,
+              showSizeChanger: true,
+              pageSizeOptions: ['20', '50', '100'],
+              showTotal: total => `共 ${total.toLocaleString()} 行`,
+              onChange: (nextPage, nextSize) => {
+                if (nextSize !== pageSize) {
+                  setPageSize(nextSize);
+                  setPage(1);
+                } else {
+                  setPage(nextPage);
+                }
+              },
+            }}
+            className='border border-gray-200 dark:border-gray-700 rounded-lg overflow-hidden'
+          />
+        )}
+      </div>
+    </div>
+  );
+});
+
+CsvPreviewPanel.displayName = 'CsvPreviewPanel';
+
 // Output Renderer Component
-const OutputRenderer: React.FC<{ output: ExecutionOutput; index: number }> = memo(({ output, index: _index }) => {
+const OutputRenderer: React.FC<{
+  output: ExecutionOutput;
+  index: number;
+  onPreviewFile?: (fileContent: any) => void;
+  onDownloadFile?: (fileContent: any) => void;
+}> = memo(({ output, index: _index, onPreviewFile, onDownloadFile }) => {
   const content = output.content;
 
   if (output.output_type === 'thought') {
@@ -473,6 +677,56 @@ const OutputRenderer: React.FC<{ output: ExecutionOutput; index: number }> = mem
             className='w-full h-auto object-contain'
             style={{ maxHeight: 600 }}
           />
+        </div>
+      )}
+
+      {output.output_type === 'file' && content && (
+        <div className='flex items-center justify-between gap-3 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50/70 dark:bg-[#1f2025] px-3.5 py-3'>
+          <div className='flex items-center gap-2.5 min-w-0'>
+            <div className='w-8 h-8 rounded-lg bg-emerald-50 dark:bg-emerald-900/30 flex items-center justify-center flex-shrink-0'>
+              <FileExcelOutlined className='text-emerald-600 dark:text-emerald-400 text-base' />
+            </div>
+            <div className='min-w-0'>
+              <div className='text-sm font-medium text-gray-800 dark:text-gray-200 truncate'>
+                {content?.name || content?.file_name || '数据集文件'}
+              </div>
+              <div className='text-[11px] text-gray-500 dark:text-gray-400 flex items-center gap-1.5'>
+                {typeof content?.row_count === 'number' && <span>{content.row_count.toLocaleString()} 行</span>}
+                {typeof content?.column_count === 'number' && (
+                  <>
+                    <span>·</span>
+                    <span>{content.column_count} 列</span>
+                  </>
+                )}
+                {content?.truncated && (
+                  <>
+                    <span>·</span>
+                    <span className='text-amber-500'>已截断</span>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+          <div className='flex items-center gap-2 flex-shrink-0'>
+            {onPreviewFile &&
+              (/\.csv$/i.test(String(content?.name || content?.file_name || '')) ||
+                /\.csv$/i.test(String(content?.file_path || content?.path || ''))) && (
+                <Button
+                  size='small'
+                  type='primary'
+                  ghost
+                  icon={<TableOutlined />}
+                  onClick={() => onPreviewFile(content)}
+                >
+                  预览表格
+                </Button>
+              )}
+            {onDownloadFile && (
+              <Button size='small' icon={<DownloadOutlined />} onClick={() => onDownloadFile(content)}>
+                下载
+              </Button>
+            )}
+          </div>
         </div>
       )}
     </>
@@ -1456,6 +1710,7 @@ const ManusRightPanel: React.FC<ManusRightPanelProps> = ({
   isRunning,
   artifacts,
   onArtifactClick,
+  onArtifactDownload,
   panelView: controlledPanelView,
   onPanelViewChange,
   previewArtifact,
@@ -1653,17 +1908,29 @@ const ManusRightPanel: React.FC<ManusRightPanelProps> = ({
           )}
           {previewArtifact && (
             <button
-              onClick={() => setPanelView(previewArtifact.type === 'image' ? 'image-preview' : 'html-preview')}
+              onClick={() =>
+                setPanelView(
+                  previewArtifact.type === 'image'
+                    ? 'image-preview'
+                    : isCsvArtifact(previewArtifact)
+                      ? 'csv-preview'
+                      : 'html-preview',
+                )
+              }
               className={classNames(
                 'px-4 py-2.5 text-xs font-medium transition-colors relative',
-                panelView === 'html-preview' || panelView === 'image-preview'
+                panelView === 'html-preview' || panelView === 'image-preview' || panelView === 'csv-preview'
                   ? 'text-gray-900 dark:text-gray-100'
                   : 'text-gray-400 hover:text-gray-600 dark:hover:text-gray-300',
               )}
             >
-              <EyeOutlined className='mr-1.5' />
+              {isCsvArtifact(previewArtifact) ? (
+                <TableOutlined className='mr-1.5' />
+              ) : (
+                <EyeOutlined className='mr-1.5' />
+              )}
               {previewArtifact.name || t('web_preview')}
-              {(panelView === 'html-preview' || panelView === 'image-preview') && (
+              {(panelView === 'html-preview' || panelView === 'image-preview' || panelView === 'csv-preview') && (
                 <div className='absolute bottom-0 left-0 right-0 h-[2px] bg-gray-900 dark:bg-gray-100 rounded-full' />
               )}
             </button>
@@ -1675,7 +1942,10 @@ const ManusRightPanel: React.FC<ManusRightPanelProps> = ({
       <div
         className={classNames(
           'flex-1 min-h-0 min-w-0 max-w-full overflow-y-auto flex flex-col',
-          panelView === 'html-preview' || panelView === 'image-preview' || panelView === 'skill-preview'
+          panelView === 'html-preview' ||
+            panelView === 'image-preview' ||
+            panelView === 'csv-preview' ||
+            panelView === 'skill-preview'
             ? 'p-0'
             : 'p-5 space-y-4',
         )}
@@ -1733,6 +2003,8 @@ const ManusRightPanel: React.FC<ManusRightPanelProps> = ({
               style={{ maxHeight: 'calc(100vh - 200px)' }}
             />
           </div>
+        ) : panelView === 'csv-preview' && previewArtifact ? (
+          <CsvPreviewPanel artifact={previewArtifact} onDownload={onArtifactDownload} />
         ) : panelView === 'summary' && summaryContent ? (
           <div className='prose prose-sm dark:prose-invert max-w-none text-gray-800 dark:text-gray-200 leading-relaxed'>
             <MarkDownContext>{summaryContent}</MarkDownContext>
@@ -2104,7 +2376,47 @@ const ManusRightPanel: React.FC<ManusRightPanelProps> = ({
                       ) : group.type === 'html-tabbed' ? (
                         <HtmlTabbedRenderer key={`html-tabbed-${gIdx}`} code={group.code} html={group.html} />
                       ) : (
-                        <OutputRenderer key={`output-${gIdx}`} output={group.output} index={gIdx} />
+                        <OutputRenderer
+                          key={`output-${gIdx}`}
+                          output={group.output}
+                          index={gIdx}
+                          onPreviewFile={fileContent => {
+                            const matched = (artifacts || []).find(
+                              a =>
+                                a.type === 'file' &&
+                                (a.filePath === fileContent?.file_path ||
+                                  a.content?.file_path === fileContent?.file_path),
+                            );
+                            const target: ArtifactItem = matched || {
+                              id: `inline-file-${gIdx}`,
+                              type: 'file',
+                              name: fileContent?.name || fileContent?.file_name || 'dataset.csv',
+                              content: fileContent,
+                              createdAt: Date.now(),
+                              downloadable: true,
+                              size: fileContent?.size,
+                              filePath: fileContent?.file_path || fileContent?.path,
+                              rowCount: fileContent?.row_count,
+                              columnCount: fileContent?.column_count,
+                              sceneName: fileContent?.scene_name,
+                              truncated: Boolean(fileContent?.truncated),
+                            };
+                            onArtifactClick?.(target);
+                          }}
+                          onDownloadFile={fileContent => {
+                            const target: ArtifactItem = {
+                              id: `inline-file-dl-${gIdx}`,
+                              type: 'file',
+                              name: fileContent?.name || fileContent?.file_name || 'dataset.csv',
+                              content: fileContent,
+                              createdAt: Date.now(),
+                              downloadable: true,
+                              size: fileContent?.size,
+                              filePath: fileContent?.file_path || fileContent?.path,
+                            };
+                            onArtifactDownload?.(target);
+                          }}
+                        />
                       );
                     })}
                   </div>

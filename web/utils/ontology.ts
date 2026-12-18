@@ -150,9 +150,16 @@ export type OntologySceneChange = {
 export type OntologySourceRefresh = {
   pending_count: number;
   changes: OntologySceneChange[];
+  base_revision?: number;
+  base_source?: 'draft' | 'active';
   generation?: {
     mode: 'llm' | 'rules';
+    strategy?: 'incremental' | 'full';
+    base_revision?: number | null;
     source_count: number;
+    cached_scene_count?: number;
+    extracted_scene_count?: number;
+    inherited_review_count?: number;
     entity_count: number;
     metric_count: number;
     relation_count: number;
@@ -160,6 +167,48 @@ export type OntologySourceRefresh = {
     warnings: string[];
   } | null;
   revision: OntologyRevision;
+};
+
+export type OntologyGenerationJobScene = {
+  scene_id: string;
+  scene_name: string;
+  status: 'pending' | 'reused' | 'cached' | 'extracting' | 'retrying' | 'done' | string;
+};
+
+export type OntologyGenerationJob = {
+  job_id: string;
+  status: 'running' | 'succeeded' | 'failed' | string;
+  stage: string;
+  stage_label: string;
+  strategy: 'incremental' | 'full';
+  base_source: 'draft' | 'active';
+  base_revision?: number | null;
+  expected_revision?: number | null;
+  mode: 'llm' | 'rules' | string;
+  force_reextract?: boolean;
+  started_at: string;
+  updated_at: string;
+  finished_at?: string | null;
+  elapsed_seconds: number;
+  total_scenes: number;
+  completed_scenes: number;
+  scenes: OntologyGenerationJobScene[];
+  stream?: {
+    model?: string | null;
+    phase?: string | null;
+    thinking_chars?: number;
+    output_chars?: number;
+    finish_reason?: string | null;
+  };
+  reused_existing?: boolean;
+  result?: {
+    pending_count: number;
+    changes: OntologySceneChange[];
+    generation?: OntologySourceRefresh['generation'];
+    revision_number?: number;
+    revision?: OntologyRevision;
+  } | null;
+  error?: { code?: string; message?: string } | null;
 };
 
 type Envelope<T> = {
@@ -226,6 +275,7 @@ export const getOntology = () =>
     draft: OntologyRevision;
     active_snapshot: OntologySnapshot | null;
     source_scenes: OntologySourceRef[];
+    scene_names?: Record<string, string>;
   }>();
 
 export const getOntologyGraph = (revision?: number) =>
@@ -270,14 +320,55 @@ export const syncOntologySnapshot = (snapshotId: string) =>
 
 export const listOntologyRevisions = () => request<{ items: OntologyRevision[] }>('/revisions');
 
-export const generateOntologyFromScenes = (expected_revision: number, apply = false, mode?: 'llm' | 'rules') => {
-  const payload: { expected_revision: number; apply: boolean; mode?: 'llm' | 'rules' } = { expected_revision, apply };
-  if (mode) payload.mode = mode;
+export const generateOntologyFromScenes = (
+  expected_revision: number,
+  apply = false,
+  options?:
+    | 'llm'
+    | 'rules'
+    | {
+        mode?: 'llm' | 'rules';
+        strategy?: 'incremental' | 'full';
+        base_source?: 'draft' | 'active';
+        force_reextract?: boolean;
+      },
+) => {
+  const opts = typeof options === 'string' ? { mode: options } : (options ?? {});
+  const payload: {
+    expected_revision: number;
+    apply: boolean;
+    mode?: 'llm' | 'rules';
+    strategy?: 'incremental' | 'full';
+    base_source?: 'draft' | 'active';
+    force_reextract?: boolean;
+  } = { expected_revision, apply };
+  if (opts.mode) payload.mode = opts.mode;
+  if (opts.strategy) payload.strategy = opts.strategy;
+  if (opts.base_source) payload.base_source = opts.base_source;
+  if (opts.force_reextract !== undefined) payload.force_reextract = opts.force_reextract;
   return request<OntologySourceRefresh>('/draft/from-active-scenes', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
 };
+
+export const startOntologyGenerationJob = (payload: {
+  expected_revision?: number;
+  mode?: 'llm' | 'rules';
+  strategy?: 'incremental' | 'full';
+  base_source?: 'draft' | 'active';
+  force_reextract?: boolean;
+}) =>
+  request<OntologyGenerationJob>('/draft/generation-jobs', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+
+export const getCurrentOntologyGenerationJob = () =>
+  request<OntologyGenerationJob | null>('/draft/generation-jobs/current');
+
+export const getOntologyGenerationJob = (jobId: string) =>
+  request<OntologyGenerationJob>(`/draft/generation-jobs/${encodeURIComponent(jobId)}`);
 
 export const getOntologyRevisionDiff = (revision: number) =>
   request<OntologySourceRefresh>(`/revisions/${revision}/diff`);
@@ -299,6 +390,32 @@ export const reviewOntologyObject = (
       target_id: payload.target_id,
       decision: payload.decision,
       expected_fingerprint: payload.fingerprint,
+      comment: payload.comment ?? '',
+    }),
+  });
+
+export const batchReviewOntologyObjects = (
+  revision: number,
+  payload: {
+    items: Array<Pick<OntologyReviewItem, 'target_type' | 'target_id' | 'fingerprint'>>;
+    decision?: 'confirmed' | 'rejected' | 'candidate';
+    comment?: string;
+  },
+) =>
+  request<{
+    reviewed_count: number;
+    skipped: Array<{ target_id: string; reason: string }>;
+    events: OntologyReviewEvent[];
+    review_state: OntologyReviewState;
+  }>(`/revisions/${revision}/reviews/batch`, {
+    method: 'POST',
+    body: JSON.stringify({
+      items: payload.items.map(item => ({
+        target_type: item.target_type,
+        target_id: item.target_id,
+        expected_fingerprint: item.fingerprint,
+      })),
+      decision: payload.decision ?? 'confirmed',
       comment: payload.comment ?? '',
     }),
   });

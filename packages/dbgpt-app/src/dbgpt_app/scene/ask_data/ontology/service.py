@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextvars import ContextVar
 import hashlib
 import json
 import logging
 import os
 import re
+import time
 from datetime import datetime, timezone
-from typing import Any, Literal
+from threading import RLock
+from typing import Any, Callable, Literal
 from uuid import uuid4
 
 from ..query.capabilities import semantic_keys
@@ -34,6 +38,7 @@ from .llm_validator import OntologyLLMValidationError
 from .markdown import (
     OntologyMarkdownParser,
     build_prompt_projection,
+    missing_bridge_contract_fields,
     with_managed_frontmatter,
 )
 from .neo4j_store import Neo4jOntologyError, Neo4jOntologyStore
@@ -62,6 +67,9 @@ class OntologyConflictError(OntologyServiceError):
 
 
 logger = logging.getLogger(__name__)
+ONTOLOGY_STREAM_PROGRESS: ContextVar[Callable[[dict[str, Any]], None] | None] = (
+    ContextVar("ontology_stream_progress", default=None)
+)
 
 
 def _env_enabled(name: str) -> bool:
@@ -104,6 +112,11 @@ class OntologyLifecycleService:
         self.generation_mode = generation_mode
         self.neo4j_store = neo4j_store or Neo4jOntologyStore()
         self.neo4j_reader = Neo4jOntologyReader(self.neo4j_store)
+        self._job_lock = RLock()
+        self._generation_jobs: dict[str, dict[str, Any]] = {}
+        self._latest_job_id: str | None = None
+        self._active_job_id: str | None = None
+        self._active_job_task: asyncio.Task[Any] | None = None
 
     def analysis_snapshot(self) -> OntologySnapshot | None:
         return self.analysis_snapshot_with_source()[0]
@@ -169,6 +182,9 @@ class OntologyLifecycleService:
                         scene_snapshot_ids=sorted(set(scene_snapshot_ids)),
                         semantic_keys=sorted(set(semantic_keys)),
                         field_refs=sorted(set(field_refs)),
+                        authorized_scene_ids=(
+                            sorted(authorized) if not is_platform_admin else None
+                        ),
                     )
                     if _env_enabled("DATAMAN_NEO4J_COMPARE_JSON"):
                         try:
@@ -496,7 +512,10 @@ class OntologyLifecycleService:
         )
         self.repository.save_snapshot(snapshot)
         try:
-            self.neo4j_store.sync_snapshot(snapshot)
+            self.neo4j_store.sync_snapshot(
+                snapshot,
+                scene_fields_by_scene=self._load_scene_fields_by_scene(),
+            )
         except Neo4jOntologyError as exc:
             raise OntologyServiceError("ONTOLOGY_NEO4J_SYNC_FAILED", str(exc)) from exc
         self._append_event(
@@ -623,6 +642,104 @@ class OntologyLifecycleService:
             revision, user_id=actor_id, scene_snapshots=scene_snapshots
         )}
 
+    def batch_review_objects(
+        self,
+        revision: int,
+        *,
+        items: list[dict[str, Any]],
+        decision: Literal["confirmed", "rejected", "candidate"] = "confirmed",
+        comment: str = "",
+        actor_id: str,
+        scene_snapshots: list[Any] | None = None,
+    ) -> dict[str, Any]:
+        """Apply one review decision across multiple targets in a single request."""
+        if not items:
+            raise OntologyServiceError(
+                "ONTOLOGY_BATCH_REVIEW_EMPTY", "请选择至少一个需要审核的对象。"
+            )
+        if decision == "rejected" and not comment.strip():
+            raise OntologyServiceError(
+                "ONTOLOGY_REVIEW_COMMENT_REQUIRED", "驳回对象时请填写审核意见。"
+            )
+        state = self.review_state(
+            revision, user_id=actor_id, scene_snapshots=scene_snapshots
+        )
+        state_by_key = {
+            (item["target_type"], item["target_id"]): item for item in state["items"]
+        }
+        source_snapshots = self._revision(revision).source_scene_snapshots
+        graph_data = None
+        events: list[dict[str, Any]] = []
+        skipped: list[dict[str, str]] = []
+        seen_keys: set[tuple[str, str]] = set()
+
+        for raw in items:
+            t_type = str(raw.get("target_type") or "")
+            t_id = str(raw.get("target_id") or "")
+            expected_fp = str(raw.get("expected_fingerprint") or "")
+            key = (t_type, t_id)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            item = state_by_key.get(key)
+            if item is None:
+                skipped.append(
+                    {"target_id": t_id, "reason": "审核对象不存在或已不在当前图谱中。"}
+                )
+                continue
+            if item["fingerprint"] != expected_fp:
+                skipped.append(
+                    {"target_id": t_id, "reason": "对象已变化，请刷新后重试。"}
+                )
+                continue
+            if decision == "confirmed" and item["object_type"] in {
+                "analysis_path",
+                "cross_scene_join",
+            }:
+                if graph_data is None:
+                    graph_data = self.graph(
+                        revision=revision,
+                        user_id=actor_id,
+                        scene_snapshots=scene_snapshots,
+                    )["graph"]
+                objects = (
+                    graph_data["nodes"] if t_type == "node" else graph_data["edges"]
+                )
+                target = next((v for v in objects if v["id"] == t_id), {})
+                missing = self._missing_bridge_review_fields(
+                    t_type, item["object_type"], target.get("data") or {}
+                )
+                if missing:
+                    skipped.append(
+                        {
+                            "target_id": t_id,
+                            "reason": f"跨场景桥接缺少分析契约信息：{'、'.join(missing)}",
+                        }
+                    )
+                    continue
+            events.append(
+                self._append_event(
+                    revision,
+                    event_type="object_review",
+                    actor_id=actor_id,
+                    target_type=t_type,
+                    target_id=t_id,
+                    target_fingerprint=expected_fp,
+                    decision=decision,
+                    comment=comment,
+                    source_scene_snapshots=source_snapshots,
+                )
+            )
+
+        return {
+            "reviewed_count": len(events),
+            "skipped": skipped,
+            "events": events,
+            "review_state": self.review_state(
+                revision, user_id=actor_id, scene_snapshots=scene_snapshots
+            ),
+        }
+
     def exclude_review_object(
         self,
         revision: int,
@@ -726,42 +843,7 @@ class OntologyLifecycleService:
     def _missing_bridge_review_fields(
         target_type: str, object_type: str, data: dict[str, Any]
     ) -> list[str]:
-        if object_type == "analysis_path":
-            scenes = data.get("scenes") or []
-            required = {
-                "恰好两个不同的涉及场景": len(set(scenes)) == 2,
-                "关系类型": bool(data.get("relation_type")),
-                "关联键": bool(data.get("join_keys")),
-                "映射依据": bool(data.get("mapping_source")),
-                "左右时间依据": bool(
-                    data.get("left_time_basis") and data.get("right_time_basis")
-                ),
-                "时间对齐条件": bool(data.get("time_alignment_conditions")),
-                "粒度对齐条件": bool(data.get("grain_alignment")),
-                "允许分析": bool(data.get("allowed_analyses")),
-                "禁止推断": bool(data.get("forbidden_inferences")),
-                "证据": bool(data.get("evidence")),
-            }
-        elif target_type == "edge" and object_type == "cross_scene_join":
-            scenes = data.get("scenes") or []
-            required = {
-                "恰好两个不同的涉及场景": len(set(scenes)) == 2,
-                "业务实体": bool(data.get("entity")),
-                "关系类型": bool(data.get("relation_type")),
-                "关联键": bool(data.get("business_key")),
-                "映射依据": bool(data.get("mapping_source")),
-                "左右时间依据": bool(
-                    data.get("left_time_basis") and data.get("right_time_basis")
-                ),
-                "时间对齐条件": bool(data.get("time_alignment_conditions")),
-                "粒度对齐条件": bool(data.get("grain_alignment")),
-                "允许分析": bool(data.get("allowed_analyses")),
-                "禁止推断": bool(data.get("forbidden_inferences")),
-                "证据": bool(data.get("evidence")),
-            }
-        else:
-            return []
-        return [label for label, present in required.items() if not present]
+        return missing_bridge_contract_fields(target_type, object_type, data)
 
     def approve_revision(
         self,
@@ -1061,6 +1143,147 @@ class OntologyLifecycleService:
         )
         return result
 
+    def _resolve_base_revision(
+        self,
+        current: OntologyRevision,
+        base_source: Literal["draft", "active"] = "draft",
+    ) -> OntologyRevision:
+        if base_source == "active":
+            active = self.active_snapshot()
+            if active is not None:
+                try:
+                    return self.repository.get_revision(active.revision)
+                except OntologyRepositoryError:
+                    pass
+        return current
+
+    def _inherit_governance_events(
+        self,
+        *,
+        base_revision: int,
+        target_revision: int,
+        scene_snapshots: list[Any],
+        actor_id: str,
+        pruned_scene_ids: set[str],
+    ) -> int:
+        """Carry forward matching object reviews and exclusions for unchanged objects."""
+        base_events = self.repository.list_events(base_revision)
+        if not base_events:
+            return 0
+        target_rev_obj = self._revision(target_revision)
+        merged_graph, _ = self._draft_graph(target_rev_obj, scene_snapshots)
+        valid_fingerprints: set[tuple[str, str, str]] = set()
+        for target_type, objects in (
+            ("node", merged_graph.nodes),
+            ("edge", merged_graph.edges),
+        ):
+            for item in objects:
+                fp = self._hash(item.model_dump(mode="json"))
+                valid_fingerprints.add((target_type, item.id, fp))
+
+        latest_reviews: dict[tuple[str, str], dict[str, Any]] = {}
+        for event in base_events:
+            if event.get("event_type") == "object_review":
+                key = (
+                    str(event.get("target_type") or ""),
+                    str(event.get("target_id") or ""),
+                )
+                latest_reviews[key] = event
+
+        if base_revision == target_revision:
+            # Existing events remain on the same draft revision; count how many still match.
+            return sum(
+                1
+                for event in latest_reviews.values()
+                if (
+                    str(event.get("target_type") or ""),
+                    str(event.get("target_id") or ""),
+                    str(event.get("target_fingerprint") or ""),
+                )
+                in valid_fingerprints
+            )
+
+        existing_target_events = self.repository.list_events(target_revision)
+        existing_review_keys = {
+            (
+                str(ev.get("target_type") or ""),
+                str(ev.get("target_id") or ""),
+                str(ev.get("target_fingerprint") or ""),
+                str(ev.get("decision") or ""),
+            )
+            for ev in existing_target_events
+            if ev.get("event_type") == "object_review"
+        }
+        existing_excl_keys = {
+            (str(ev.get("target_type") or ""), str(ev.get("target_id") or ""))
+            for ev in existing_target_events
+            if ev.get("event_type") == "object_excluded"
+        }
+
+        inherited_count = 0
+        for event in latest_reviews.values():
+            t_type = str(event.get("target_type") or "")
+            t_id = str(event.get("target_id") or "")
+            t_fp = str(event.get("target_fingerprint") or "")
+            decision = str(event.get("decision") or "")
+            if (t_type, t_id, t_fp) not in valid_fingerprints:
+                continue
+            if (t_type, t_id, t_fp, decision) in existing_review_keys:
+                inherited_count += 1
+                continue
+            self._append_event(
+                target_revision,
+                event_type="object_review",
+                actor_id=str(event.get("actor_id") or actor_id),
+                target_type=t_type,
+                target_id=t_id,
+                target_fingerprint=t_fp,
+                decision=decision,
+                comment=str(event.get("comment") or ""),
+                source_scene_snapshots=target_rev_obj.source_scene_snapshots,
+                metadata={
+                    **(event.get("metadata") or {}),
+                    "inherited_from_revision": base_revision,
+                },
+            )
+            inherited_count += 1
+
+        for event in _excluded_review_events(base_events):
+            t_type = str(event.get("target_type") or "")
+            t_id = str(event.get("target_id") or "")
+            if (t_type, t_id) in existing_excl_keys:
+                continue
+            meta = event.get("metadata") or {}
+            obj = meta.get("object") or {}
+            obj_data = obj.get("data") if isinstance(obj, dict) else {}
+            obj_scenes = set()
+            if isinstance(obj_data, dict):
+                for key in ("source_scene", "source_scenes", "scenes"):
+                    val = obj_data.get(key)
+                    if isinstance(val, str) and val:
+                        obj_scenes.add(val)
+                    elif isinstance(val, list):
+                        obj_scenes.update(str(v) for v in val if v)
+            if obj_scenes and obj_scenes & pruned_scene_ids:
+                continue
+            self._append_event(
+                target_revision,
+                event_type="object_excluded",
+                actor_id=str(event.get("actor_id") or actor_id),
+                target_type=t_type,
+                target_id=t_id,
+                target_fingerprint=event.get("target_fingerprint"),
+                decision="excluded",
+                comment=str(event.get("comment") or ""),
+                source_scene_snapshots=target_rev_obj.source_scene_snapshots,
+                metadata={
+                    **meta,
+                    "inherited_from_revision": base_revision,
+                },
+            )
+
+        return inherited_count
+
     async def generate_from_active_scenes_async(
         self,
         *,
@@ -1069,16 +1292,32 @@ class OntologyLifecycleService:
         expected_revision: int | None = None,
         apply: bool = False,
         mode: Literal["llm", "rules"] | None = None,
+        strategy: Literal["incremental", "full"] = "incremental",
+        base_source: Literal["draft", "active"] = "draft",
+        force_reextract: bool = False,
+        progress_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
-        """Async LLM-capable draft generation entrypoint."""
+        """Async LLM-capable draft generation entrypoint supporting incremental & full strategies."""
         current, source, result = self._generation_base(
             scene_snapshots=scene_snapshots,
             user_id=user_id,
             expected_revision=expected_revision,
+            base_source=base_source,
         )
+        base_rev = self._resolve_base_revision(current, base_source)
+        result["base_revision"] = base_rev.revision
+        result["base_source"] = base_source
         if not apply:
             return result
         selected_mode = self._selected_generation_mode(mode, default="llm")
+        cache_get = getattr(self.repository, "get_scene_extraction", None)
+        cache_set = getattr(self.repository, "save_scene_extraction", None)
+        stream_token = None
+        if progress_callback is not None:
+            def _stream_hook(info: dict[str, Any]) -> None:
+                progress_callback({"event": "llm_stream", **info})
+
+            stream_token = ONTOLOGY_STREAM_PROGRESS.set(_stream_hook)
         try:
             if selected_mode == "llm":
                 if self.llm_generator is None:
@@ -1086,10 +1325,35 @@ class OntologyLifecycleService:
                         "ONTOLOGY_LLM_UNAVAILABLE",
                         "模型暂时不可用，未生成草稿。",
                     )
-                generation = await self.llm_generator.generate(
-                    normalize_scene_sources(scene_snapshots),
-                    revision=current.revision,
-                )
+                normalized_sources = normalize_scene_sources(scene_snapshots)
+                if strategy == "incremental" and hasattr(
+                    self.llm_generator, "generate_incremental"
+                ):
+                    excluded_events = _excluded_review_events(
+                        self.repository.list_events(base_rev.revision)
+                    )
+                    generation = await self.llm_generator.generate_incremental(
+                        normalized_sources,
+                        revision=current.revision,
+                        base_markdown=base_rev.ontology_md,
+                        base_revision=base_rev.revision,
+                        base_source_snapshots=base_rev.source_scene_snapshots,
+                        excluded_events=excluded_events,
+                        cache_get=cache_get,
+                        cache_set=cache_set,
+                        force_reextract=force_reextract,
+                        progress_callback=progress_callback,
+                    )
+                else:
+                    generation = await self.llm_generator.generate(
+                        normalized_sources,
+                        revision=current.revision,
+                        base_revision=base_rev.revision,
+                        cache_get=cache_get,
+                        cache_set=cache_set,
+                        force_reextract=force_reextract,
+                        progress_callback=progress_callback,
+                    )
                 markdown = generation.markdown
             else:
                 markdown = generate_ontology_markdown_from_scene_sources(
@@ -1100,12 +1364,40 @@ class OntologyLifecycleService:
             raise OntologyServiceError(exc.code, str(exc)) from exc
         except OntologyLLMValidationError as exc:
             raise OntologyServiceError(exc.code, str(exc)) from exc
+        finally:
+            if stream_token is not None:
+                ONTOLOGY_STREAM_PROGRESS.reset(stream_token)
+
+        if progress_callback is not None:
+            try:
+                progress_callback({"event": "saving_draft"})
+            except Exception:
+                pass
         draft = self.save_draft(
             markdown=markdown,
             user_id=user_id,
             expected_revision=current.revision,
         )
         draft = self.repository.save_source_scene_snapshots(draft.revision, source)
+
+        inherited_count = 0
+        if generation.strategy == "incremental":
+            pruned_scenes = {
+                str(item["scene_id"])
+                for item in result.get("changes") or []
+                if item.get("kind") in {"removed", "changed"} and item.get("scene_id")
+            }
+            inherited_count = self._inherit_governance_events(
+                base_revision=base_rev.revision,
+                target_revision=draft.revision,
+                scene_snapshots=scene_snapshots,
+                actor_id=user_id,
+                pruned_scene_ids=pruned_scenes,
+            )
+            generation = generation.model_copy(
+                update={"inherited_review_count": inherited_count}
+            )
+
         self._append_event(
             draft.revision,
             event_type="draft_generated",
@@ -1113,10 +1405,258 @@ class OntologyLifecycleService:
             content_hash=self._hash(draft.ontology_md),
             source_scene_snapshots=source,
             comment=selected_mode,
+            metadata={
+                "strategy": generation.strategy,
+                "base_revision": base_rev.revision,
+                "cached_scene_count": generation.cached_scene_count,
+                "extracted_scene_count": generation.extracted_scene_count,
+                "inherited_review_count": inherited_count,
+            },
         )
         result["revision"] = draft
         result["generation"] = self._generation_summary_payload(generation)
         return result
+
+    def _job_snapshot(self, job: dict[str, Any]) -> dict[str, Any]:
+        payload = {
+            **job,
+            "scenes": [dict(item) for item in job.get("scenes") or []],
+            "stream": dict(job.get("stream") or {}),
+            "result": dict(job["result"]) if isinstance(job.get("result"), dict) else None,
+            "error": dict(job["error"]) if isinstance(job.get("error"), dict) else None,
+        }
+        started_mono = payload.pop("_started_mono", None)
+        if payload.get("status") == "running" and isinstance(started_mono, (int, float)):
+            payload["elapsed_seconds"] = round(
+                max(0.0, time.monotonic() - float(started_mono)), 1
+            )
+        return payload
+
+    def get_generation_job(self, job_id: str | None = None) -> dict[str, Any] | None:
+        with self._job_lock:
+            target_id = job_id or self._active_job_id or self._latest_job_id
+            if not target_id:
+                return None
+            job = self._generation_jobs.get(target_id)
+            if job is None:
+                return None
+            return self._job_snapshot(job)
+
+    def start_generation_job(
+        self,
+        *,
+        scene_snapshots: list[Any],
+        user_id: str,
+        expected_revision: int | None = None,
+        mode: Literal["llm", "rules"] | None = None,
+        strategy: Literal["incremental", "full"] = "incremental",
+        base_source: Literal["draft", "active"] = "draft",
+        force_reextract: bool = False,
+    ) -> dict[str, Any]:
+        """Start or attach to a single-flight background ontology draft generation job."""
+        with self._job_lock:
+            if self._active_job_id:
+                existing = self._generation_jobs.get(self._active_job_id)
+                if existing is not None and existing.get("status") == "running":
+                    snap = self._job_snapshot(existing)
+                    snap["reused_existing"] = True
+                    return snap
+
+            current, _, base_info = self._generation_base(
+                scene_snapshots=scene_snapshots,
+                user_id=user_id,
+                expected_revision=expected_revision,
+                base_source=base_source,
+            )
+            base_rev = self._resolve_base_revision(current, base_source)
+            selected_mode = self._selected_generation_mode(mode, default="llm")
+            normalized_sources = normalize_scene_sources(scene_snapshots)
+            now_iso = datetime.now(timezone.utc).isoformat()
+            job_id = f"ontojob_{uuid4().hex[:16]}"
+            job: dict[str, Any] = {
+                "job_id": job_id,
+                "status": "running",
+                "stage": "preparing",
+                "stage_label": "准备场景语义文档与缓存检查",
+                "strategy": strategy,
+                "base_source": base_source,
+                "base_revision": base_rev.revision,
+                "expected_revision": current.revision,
+                "mode": selected_mode,
+                "force_reextract": force_reextract,
+                "created_by": user_id,
+                "started_at": now_iso,
+                "updated_at": now_iso,
+                "finished_at": None,
+                "elapsed_seconds": 0.0,
+                "_started_mono": time.monotonic(),
+                "total_scenes": len(normalized_sources),
+                "completed_scenes": 0,
+                "scenes": [
+                    {
+                        "scene_id": src.scene_id,
+                        "scene_name": src.name or src.scene_id,
+                        "status": "pending",
+                    }
+                    for src in normalized_sources
+                ],
+                "stream": {
+                    "model": None,
+                    "phase": None,
+                    "thinking_chars": 0,
+                    "output_chars": 0,
+                    "finish_reason": None,
+                },
+                "pending_count": base_info.get("pending_count", 0),
+                "result": None,
+                "error": None,
+                "reused_existing": False,
+            }
+            self._generation_jobs[job_id] = job
+            self._active_job_id = job_id
+            self._latest_job_id = job_id
+            # Prune old completed jobs to keep memory bounded
+            if len(self._generation_jobs) > 20:
+                removable = [
+                    jid
+                    for jid, item in self._generation_jobs.items()
+                    if jid != self._active_job_id and item.get("status") != "running"
+                ]
+                for old_id in removable[:-15]:
+                    self._generation_jobs.pop(old_id, None)
+
+        def _update_progress(event: dict[str, Any]) -> None:
+            ev_type = str(event.get("event") or "")
+            with self._job_lock:
+                target = self._generation_jobs.get(job_id)
+                if target is None or target.get("status") != "running":
+                    return
+                target["updated_at"] = datetime.now(timezone.utc).isoformat()
+                scene_id = str(event.get("scene_id") or "")
+                scene_entry = next(
+                    (s for s in target["scenes"] if s["scene_id"] == scene_id), None
+                )
+                if ev_type == "scene_reused":
+                    target["stage"] = "extracting_scenes"
+                    target["stage_label"] = f"保留未变更场景：{event.get('scene_name') or scene_id}"
+                    if scene_entry is not None:
+                        scene_entry["status"] = "reused"
+                elif ev_type == "scene_cached":
+                    target["stage"] = "extracting_scenes"
+                    target["stage_label"] = f"命中抽取缓存：{event.get('scene_name') or scene_id}"
+                    if scene_entry is not None:
+                        scene_entry["status"] = "cached"
+                elif ev_type == "scene_extracting":
+                    target["stage"] = "extracting_scenes"
+                    target["stage_label"] = f"抽取场景语义：{event.get('scene_name') or scene_id}"
+                    if scene_entry is not None:
+                        scene_entry["status"] = "extracting"
+                elif ev_type == "scene_retrying":
+                    target["stage"] = "extracting_scenes"
+                    target["stage_label"] = f"校验修复重试：{event.get('scene_name') or scene_id}"
+                    if scene_entry is not None:
+                        scene_entry["status"] = "retrying"
+                elif ev_type == "scene_extracted":
+                    if scene_entry is not None:
+                        scene_entry["status"] = "done"
+                elif ev_type == "synthesizing_global":
+                    eff_strategy = event.get("strategy") or target["strategy"]
+                    target["stage"] = "synthesizing_global"
+                    target["stage_label"] = (
+                        "正在增量整合全局业务本体与跨场景桥接"
+                        if eff_strategy == "incremental"
+                        else "正在全量归并全局业务本体"
+                    )
+                    target["stream"] = {
+                        "model": target["stream"].get("model"),
+                        "phase": "thinking",
+                        "thinking_chars": 0,
+                        "output_chars": 0,
+                        "finish_reason": None,
+                    }
+                elif ev_type == "global_retrying":
+                    target["stage"] = "synthesizing_global"
+                    target["stage_label"] = "全局整合结果校验修复重试中"
+                elif ev_type == "saving_draft":
+                    target["stage"] = "saving_draft"
+                    target["stage_label"] = "正在保存本体草稿并继承历史审核记录"
+                elif ev_type == "llm_stream":
+                    target["stream"] = {
+                        "model": event.get("model") or target["stream"].get("model"),
+                        "phase": event.get("phase"),
+                        "thinking_chars": int(event.get("thinking_chars") or 0),
+                        "output_chars": int(event.get("output_chars") or 0),
+                        "finish_reason": event.get("finish_reason"),
+                    }
+                target["completed_scenes"] = sum(
+                    1
+                    for s in target["scenes"]
+                    if s["status"] in {"reused", "cached", "done"}
+                )
+
+        async def _run_job() -> None:
+            try:
+                res = await self.generate_from_active_scenes_async(
+                    scene_snapshots=scene_snapshots,
+                    user_id=user_id,
+                    expected_revision=expected_revision,
+                    apply=True,
+                    mode=mode,
+                    strategy=strategy,
+                    base_source=base_source,
+                    force_reextract=force_reextract,
+                    progress_callback=_update_progress,
+                )
+                now_done = datetime.now(timezone.utc).isoformat()
+                with self._job_lock:
+                    target = self._generation_jobs.get(job_id)
+                    if target is not None:
+                        started_mono = target.get("_started_mono")
+                        target["status"] = "succeeded"
+                        target["stage"] = "completed"
+                        target["stage_label"] = "本体草稿生成完成"
+                        target["finished_at"] = now_done
+                        target["updated_at"] = now_done
+                        if isinstance(started_mono, (int, float)):
+                            target["elapsed_seconds"] = round(
+                                max(0.0, time.monotonic() - float(started_mono)), 1
+                            )
+                        target["completed_scenes"] = target["total_scenes"]
+                        target["result"] = {
+                            "pending_count": res["pending_count"],
+                            "changes": res["changes"],
+                            "generation": res.get("generation"),
+                            "revision_number": res["revision"].revision,
+                        }
+                    if self._active_job_id == job_id:
+                        self._active_job_id = None
+            except Exception as exc:
+                code = (
+                    exc.code
+                    if isinstance(exc, OntologyServiceError)
+                    else "ONTOLOGY_GENERATION_FAILED"
+                )
+                now_fail = datetime.now(timezone.utc).isoformat()
+                logger.exception("Background ontology generation job %s failed", job_id)
+                with self._job_lock:
+                    target = self._generation_jobs.get(job_id)
+                    if target is not None:
+                        started_mono = target.get("_started_mono")
+                        target["status"] = "failed"
+                        target["stage"] = "failed"
+                        target["stage_label"] = f"生成失败：{exc}"
+                        target["finished_at"] = now_fail
+                        target["updated_at"] = now_fail
+                        if isinstance(started_mono, (int, float)):
+                            target["elapsed_seconds"] = round(
+                                max(0.0, time.monotonic() - float(started_mono)), 1
+                            )
+                        target["error"] = {"code": code, "message": str(exc)}
+                    if self._active_job_id == job_id:
+                        self._active_job_id = None
+
+        self._active_job_task = asyncio.create_task(_run_job())
+        return self.get_generation_job(job_id) or {}
 
     def activate(
         self, snapshot_id: str, *, actor_id: str = "system"
@@ -1182,7 +1722,10 @@ class OntologyLifecycleService:
     ) -> dict[str, Any]:
         try:
             snapshot = self.repository.get_snapshot(snapshot_id)
-            result = self.neo4j_store.sync_snapshot(snapshot)
+            result = self.neo4j_store.sync_snapshot(
+                snapshot,
+                scene_fields_by_scene=self._load_scene_fields_by_scene(),
+            )
             self._append_event(
                 snapshot.revision,
                 event_type="snapshot_synced",
@@ -1206,6 +1749,43 @@ class OntologyLifecycleService:
 
     def active_snapshot(self) -> OntologySnapshot | None:
         return self.repository.active_snapshot()
+
+    def _load_scene_fields_by_scene(self) -> dict[str, set[str]] | None:
+        """Load active scene view_schema column names for Rev 3 field-binding fallback."""
+        if not isinstance(self.repository, SqlOntologyRepository):
+            return None
+        try:
+            from sqlalchemy import text
+
+            with self.repository.db_manager.session() as session:
+                rows = session.execute(
+                    text(
+                        "SELECT scene_id, view_schema_json "
+                        "FROM ask_data_scene_revision "
+                        "WHERE status = 'active'"
+                    )
+                ).fetchall()
+            result: dict[str, set[str]] = {}
+            for scene_id, view_schema_raw in rows:
+                if not scene_id or not view_schema_raw:
+                    continue
+                schema = (
+                    json.loads(view_schema_raw)
+                    if isinstance(view_schema_raw, str)
+                    else view_schema_raw
+                )
+                if not isinstance(schema, dict):
+                    continue
+                cols = {
+                    str(col.get("name")).strip()
+                    for col in (schema.get("columns") or [])
+                    if isinstance(col, dict) and str(col.get("name") or "").strip()
+                }
+                if cols:
+                    result[str(scene_id)] = cols
+            return result or None
+        except Exception:
+            return None
 
     def graph(
         self,
@@ -1306,6 +1886,7 @@ class OntologyLifecycleService:
         scene_snapshots: list[Any],
         user_id: str,
         expected_revision: int | None,
+        base_source: Literal["draft", "active"] = "draft",
     ) -> tuple[OntologyRevision, list[dict[str, str]], dict[str, Any]]:
         current = self.draft(user_id=user_id)
         if expected_revision is not None and current.revision != expected_revision:
@@ -1313,9 +1894,10 @@ class OntologyLifecycleService:
                 "ONTOLOGY_REVISION_CONFLICT",
                 "本体文档已被其他用户更新，请刷新后再生成本体草稿。",
             )
+        base_rev = self._resolve_base_revision(current, base_source)
         previous = {
             str(item.get("scene_id")): item
-            for item in current.source_scene_snapshots
+            for item in base_rev.source_scene_snapshots
             if item.get("scene_id")
         }
         source = source_snapshot_refs(scene_snapshots)
@@ -1388,7 +1970,12 @@ class OntologyLifecycleService:
     ) -> dict[str, Any]:
         return {
             "mode": generation.mode,
+            "strategy": generation.strategy,
+            "base_revision": generation.base_revision,
             "source_count": generation.source_count,
+            "cached_scene_count": generation.cached_scene_count,
+            "extracted_scene_count": generation.extracted_scene_count,
+            "inherited_review_count": generation.inherited_review_count,
             "entity_count": generation.entity_count,
             "metric_count": generation.metric_count,
             "relation_count": generation.relation_count,
@@ -1548,9 +2135,21 @@ def _declared_scene_metric_tokens(scene_snapshots: list[Any]) -> dict[str, set[s
             for value in (metric.key, metric.name):
                 if value:
                     tokens.add(str(value).strip())
-        if config.metrics:
-            from .generator import scene_semantic_keys_from_source
+        from ..scene.markdown import split_scene_documents
+        from .generator import (
+            declared_business_semantics_metrics,
+            scene_semantic_keys_from_source,
+        )
 
+        body_docs = split_scene_documents(parser.parse(semantic_md).body_markdown)
+        body_metrics = declared_business_semantics_metrics(
+            body_docs.get("business_semantics_md", "")
+        )
+        for metric in body_metrics:
+            for value in (metric.get("semantic_key"), metric.get("name")):
+                if value:
+                    tokens.add(str(value).strip())
+        if config.metrics or body_metrics:
             tokens.update(scene_semantic_keys_from_source(source))
     return declared
 
@@ -1923,6 +2522,7 @@ def _default_ontology_llm_generator(
             if not candidate_models:
                 raise RuntimeError("No models available for Ontology generator")
             last_error = None
+            progress_cb = ONTOLOGY_STREAM_PROGRESS.get()
             for selected_model in candidate_models:
                 request = ModelRequest.build_request(
                     selected_model,
@@ -1935,6 +2535,85 @@ def _default_ontology_llm_generator(
                     temperature=0,
                 )
                 try:
+                    if hasattr(llm_client, "generate_stream"):
+                        text = ""
+                        thinking_text = ""
+                        finish_reason = None
+                        last_output = None
+                        last_emit = 0.0
+                        async for chunk in llm_client.generate_stream(request):
+                            last_output = chunk
+                            if not chunk.success:
+                                break
+                            is_inc = bool(getattr(chunk, "incremental", False))
+                            if getattr(chunk, "has_thinking", False):
+                                chunk_think = str(chunk.thinking_text or "")
+                                thinking_text = (
+                                    thinking_text + chunk_think
+                                    if is_inc
+                                    else chunk_think
+                                )
+                            if chunk.has_text:
+                                chunk_text = str(chunk.text or "")
+                                text = text + chunk_text if is_inc else chunk_text
+                            if getattr(chunk, "finish_reason", None):
+                                finish_reason = chunk.finish_reason
+                            if progress_cb is not None:
+                                now_ts = time.monotonic()
+                                if now_ts - last_emit >= 0.5:
+                                    last_emit = now_ts
+                                    try:
+                                        progress_cb(
+                                            {
+                                                "model": selected_model,
+                                                "phase": (
+                                                    "generating"
+                                                    if text
+                                                    else "thinking"
+                                                ),
+                                                "thinking_chars": len(thinking_text),
+                                                "output_chars": len(text),
+                                                "finish_reason": finish_reason,
+                                            }
+                                        )
+                                    except Exception:
+                                        pass
+                        if (
+                            last_output is not None
+                            and last_output.success
+                            and text.strip()
+                        ):
+                            if finish_reason == "length":
+                                logger.warning(
+                                    "Ontology generator model %s stream truncated "
+                                    "(finish_reason=length, output_chars=%d, thinking_chars=%d)",
+                                    selected_model,
+                                    len(text),
+                                    len(thinking_text),
+                                )
+                            if progress_cb is not None:
+                                try:
+                                    progress_cb(
+                                        {
+                                            "model": selected_model,
+                                            "phase": "completed",
+                                            "thinking_chars": len(thinking_text),
+                                            "output_chars": len(text),
+                                            "finish_reason": finish_reason,
+                                        }
+                                    )
+                                except Exception:
+                                    pass
+                            return text
+                        last_error = RuntimeError(
+                            f"Ontology generator model {selected_model} stream failed"
+                            + (
+                                f" (error_code={last_output.error_code})"
+                                if last_output is not None and not last_output.success
+                                else ""
+                            )
+                        )
+                        continue
                     response = await llm_client.generate(request)
                 except Exception as exc:
                     last_error = exc
