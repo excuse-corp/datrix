@@ -276,7 +276,29 @@ def test_qwen38_disable_thinking_removes_reasoning_controls():
 
     payload = client._build_request(_request("Qwen3.8-flash-next-fp8"))
 
-    assert payload["extra_body"] == {"enable_thinking": False}
+    assert payload["extra_body"] == {
+        "enable_thinking": False,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+
+
+def test_qwen38_reasoning_effort_none_disables_thinking_with_vllm_chat_template_kwargs():
+    client = OpenAILLMClient(
+        openai_client=_FakeClient(None),
+        model="Qwen3.8-27B-FP8",
+    )
+    request = ModelRequest.build_request(
+        "Qwen3.8-27B-FP8",
+        messages=[ModelMessage(role=ModelMessageRoleType.HUMAN, content="SELECT 1")],
+        reasoning_effort="none",
+    )
+
+    payload = client._build_request(request)
+
+    assert payload["extra_body"] == {
+        "enable_thinking": False,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
 
 
 def test_qwen38_drops_thinking_budget_when_reasoning_effort_is_present():

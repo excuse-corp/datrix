@@ -199,3 +199,109 @@ def test_executor_does_not_mark_exact_row_limit_as_truncated():
 
     assert len(rows) == 2
     assert not truncated
+
+
+def test_ast_validator_rejects_postgres_ilike_function_call():
+    from dbgpt_app.scene.ask_data.query.ast_validator import RepairableQueryError
+
+    validator = QueryAstValidator()
+    validator.validate(
+        "SELECT department_id FROM dbo.vw_contracts WHERE department_id ILIKE '%abc%'",
+        _snapshot(),
+        dialect="postgresql",
+    )
+    with pytest.raises(RepairableQueryError, match="infix operators"):
+        validator.validate(
+            "SELECT department_id FROM dbo.vw_contracts WHERE ILIKE(department_id, '%abc%')",
+            _snapshot(),
+            dialect="postgresql",
+        )
+
+
+def test_executor_explain_uses_savepoint_so_pg_transaction_survives_explain_error():
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from dbgpt_app.scene.ask_data.query.compiler import CompiledQuery
+
+    state = {"aborted": False, "savepoints": 0, "rolled_back_savepoint": 0}
+
+    class FakeResult:
+        def keys(self):
+            return ["department_id"]
+
+        def mappings(self):
+            return [{"department_id": "D1"}]
+
+    class FakeConnection:
+        @contextmanager
+        def begin(self):
+            yield self
+
+        @contextmanager
+        def begin_nested(self):
+            state["savepoints"] += 1
+            try:
+                yield self
+            except Exception:
+                state["rolled_back_savepoint"] += 1
+                state["aborted"] = False
+                raise
+
+        def execution_options(self, **kwargs):
+            return self
+
+        def execute(self, stmt, params=None):
+            sql = str(stmt)
+            if state["aborted"]:
+                raise RuntimeError("InFailedSqlTransaction")
+            if sql.startswith("EXPLAIN"):
+                state["aborted"] = True
+                raise RuntimeError("transient EXPLAIN error")
+            return FakeResult()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class FakeEngine:
+        dialect = SimpleNamespace(name="postgresql")
+
+        def connect(self):
+            return FakeConnection()
+
+    compiled = CompiledQuery(
+        "SELECT department_id FROM dbo.vw_contracts",
+        {},
+        [],
+        "llm-sql-1",
+        "sha256:test",
+    )
+    keys, rows, truncated, _ = SafeSceneQueryExecutor().execute(
+        FakeEngine(), compiled, _snapshot(), enforce_row_limit=False
+    )
+    assert keys == ["department_id"]
+    assert rows == [{"department_id": "D1"}]
+    assert not truncated
+    assert state["savepoints"] >= 2
+    assert state["rolled_back_savepoint"] == 1
+
+
+def test_ast_validator_allows_union_select_on_bound_view_and_rejects_unbound():
+    validator = QueryAstValidator()
+    validator.validate(
+        "SELECT department_id FROM dbo.vw_contracts WHERE department_id = 'A' "
+        "UNION ALL "
+        "SELECT department_id FROM dbo.vw_contracts WHERE department_id = 'B'",
+        _snapshot(),
+        dialect="postgresql",
+    )
+    with pytest.raises(QuerySafetyError):
+        validator.validate(
+            "SELECT department_id FROM dbo.vw_contracts "
+            "UNION ALL "
+            "SELECT department_id FROM dbo.other_table",
+            _snapshot(),
+            dialect="postgresql",
+        )

@@ -15,6 +15,20 @@ from dbgpt.agent.resource.tool.base import tool
 logger = logging.getLogger(__name__)
 
 
+def _truncate_interpreter_output(text: str, max_length: int = 8000) -> str:
+    """Keep both the beginning and the summary commonly printed at the end."""
+    if len(text) <= max_length:
+        return text
+    notice = (
+        f"\n\n... [Output truncated, length: {len(text)} chars. "
+        "Showing the beginning and end of the output.]\n\n"
+    )
+    available = max(0, max_length - len(notice))
+    head = available // 2
+    tail = available - head
+    return text[:head] + notice + text[-tail:]
+
+
 def _try_repair_truncated_code(raw_code: str) -> Optional[str]:
     """Attempt to fix code that was truncated by the LLM's token limit."""
     lines = raw_code.split("\n")
@@ -63,7 +77,9 @@ def make_code_interpreter(react_state: Dict[str, Any]):
             "Use this tool when you need to run Python code to process data, "
             "generate charts, or perform calculations. "
             "When AskData CSV datasets exist in the session, ASK_DATA_FILES (dict) and "
-            "LATEST_ASK_DATA_FILE (str) are preloaded. Print concise summary tables, "
+            "LATEST_ASK_DATA_FILE (str) and ASK_DATA_CATALOG (dict) are preloaded. "
+            "Use the catalog to select a dataset and inspect its grain, columns, and truncation state. "
+            "Print concise summary tables, "
             "metrics, and anomalies rather than entire large DataFrames. "
             'Parameters: {{"code": "python code string"}}'
         )
@@ -131,6 +147,24 @@ def make_code_interpreter(react_state: Dict[str, Any]):
             )
             preamble_lines.append(
                 f"LATEST_ASK_DATA_FILE = {json.dumps(str(ask_data_datasets[-1]['file_path']), ensure_ascii=False)}"
+            )
+            catalog = {
+                str(item.get("dataset_id") or f"dataset_{idx + 1}"): {
+                    "scene_name": str(item.get("scene_name") or ""),
+                    "row_count": item.get("row_count"),
+                    "columns": item.get("columns") or [],
+                    "truncated": bool(item.get("truncated")),
+                    "is_aggregated": bool(item.get("is_aggregated")),
+                    "data_caliber_summary": str(
+                        item.get("data_caliber_summary") or ""
+                    )[:600],
+                }
+                for idx, item in enumerate(ask_data_datasets)
+            }
+            preamble_lines.append(
+                "ASK_DATA_CATALOG = json.loads("
+                f"{json.dumps(json.dumps(catalog, ensure_ascii=False), ensure_ascii=False)}"
+                ")"
             )
         preamble = "\n".join(preamble_lines) + "\n"
         full_code = preamble + code
@@ -220,12 +254,7 @@ def make_code_interpreter(react_state: Dict[str, Any]):
         if output_text.strip():
             clean_output = output_text.strip()
             max_out_len = 8000
-            if len(clean_output) > max_out_len:
-                truncation_notice = (
-                    f"\n\n... [Output truncated, length: {len(clean_output)} chars."
-                    f" Only showing first {max_out_len} chars.]"
-                )
-                clean_output = clean_output[:max_out_len] + truncation_notice
+            clean_output = _truncate_interpreter_output(clean_output, max_out_len)
             chunks.append({"output_type": "text", "content": clean_output})
         else:
             chunks.append(

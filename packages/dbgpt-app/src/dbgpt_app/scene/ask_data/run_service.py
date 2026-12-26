@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from time import monotonic
-from typing import Any, Awaitable, Callable
 from uuid import uuid4
 
 from .agents.orchestrator import AskDataOrchestrator, QueryRunResult
+from .agents.scene_query_agent import SceneQueryAgent
+from .agents.scene_task import EngineResolver, EventHandler
 from .models import AgentRun, InMemoryRunRepository, QueryRun, RunStatus
+from .models.run_repository import RunRepositoryError
 from .schemas.plan import MainAgentPlan
+from .schemas.snapshot import Snapshot
 
 
 class RunExecutionService:
@@ -33,15 +37,16 @@ class RunExecutionService:
         plan: MainAgentPlan,
         user_id: str,
         request_id: str,
-        engine_resolver: Callable[[str], Any | Awaitable[Any]],
+        engine_resolver: EngineResolver,
         conversation_id: str | None = None,
         idempotency_key: str | None = None,
         query_id: str | None = None,
         max_agents: int | None = None,
         entry_type: str = "main_agent",
         sql_by_task: dict[str, str] | None = None,
-        on_task_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
-        on_combine_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        sql_agent: SceneQueryAgent | None = None,
+        on_task_event: EventHandler | None = None,
+        on_combine_event: EventHandler | None = None,
         authorized_scene_ids: list[str] | None = None,
         is_platform_admin: bool = True,
         authz_version: int = 0,
@@ -54,113 +59,119 @@ class RunExecutionService:
             allowed_scene_ids = {str(scene_id) for scene_id in authorized_scene_ids}
             if any(task.scene_id not in allowed_scene_ids for task in plan.tasks):
                 raise ValueError("SCENE_ACCESS_FORBIDDEN")
+        plan_json = plan.model_dump(mode="json")
         if idempotency_key:
             idempotency_key = f"{idempotency_key}:authz-{authz_version}"
-        if idempotency_key:
-            existing = self.repository.find_by_idempotency(user_id, idempotency_key)
-            if existing:
-                if (
-                    existing.question != question
-                    or existing.plan_json != plan.model_dump(mode="json")
-                    or existing.entry_type != entry_type
-                ):
-                    raise ValueError("IDEMPOTENCY_KEY_CONFLICT")
-                return existing, self._replay_result(existing)
+
+        def replay() -> tuple[QueryRun, QueryRunResult] | None:
+            if not idempotency_key:
+                return None
+            previous = self.repository.find_by_idempotency(user_id, idempotency_key)
+            if previous is None:
+                return None
+            if (previous.question, previous.plan_json, previous.entry_type) != (
+                question,
+                plan_json,
+                entry_type,
+            ):
+                raise ValueError("IDEMPOTENCY_KEY_CONFLICT")
+            return previous, self._replay_result(previous)
+
+        if cached := replay():
+            return cached
+
+        existing = None
+        if query_id:
+            try:
+                existing = self.repository.get_query(query_id)
+            except RunRepositoryError as exc:
+                if str(exc) != "QUERY_NOT_FOUND":
+                    raise
         query_id = query_id or f"qry_{uuid4().hex}"
-        started_at = datetime.now(timezone.utc)
-        run_model = QueryRun(
-                query_id=query_id,
-                request_id=request_id,
-                conversation_id=conversation_id,
-                user_id=user_id,
-                entry_type=entry_type,
-                question=question,
-                plan_json=plan.model_dump(mode="json"),
-                combine_mode=plan.combine.mode if plan.combine else None,
-                # The SQL run does not select or pin the global Ontology.  The
-                # post-query Agent analysis records the Ontology snapshot it
-                # actually reads in its own context.
-                ontology_snapshot_id=None,
-                idempotency_key=idempotency_key,
-                status=RunStatus.RUNNING,
-                started_at=started_at,
-                clarification_round=(
-                    self.repository.get_query(query_id).clarification_round
-                    if query_id and self._query_exists(query_id)
-                    else 0
-                ),
-            )
-        if query_id and self._query_exists(query_id):
-            existing = self.repository.get_query(query_id)
+        run = QueryRun(
+            query_id=query_id,
+            request_id=request_id,
+            conversation_id=conversation_id,
+            user_id=user_id,
+            entry_type=entry_type,
+            question=question,
+            plan_json=plan_json,
+            combine_mode=plan.combine.mode if plan.combine else None,
+            idempotency_key=idempotency_key,
+            status=RunStatus.RUNNING,
+            started_at=datetime.now(timezone.utc),
+            clarification_round=existing.clarification_round if existing else 0,
+        )
+        if existing is not None:
             if existing.status != RunStatus.CLARIFICATION_REQUIRED:
                 raise ValueError("QUERY_NOT_CLARIFICATION_REQUIRED")
-            run = self.repository.save_query(
-                existing.model_copy(update=run_model.model_dump())
-            )
+            run = self.repository.save_query(run)
         else:
             try:
-                run = self.repository.create_query(run_model)
-            except Exception as exc:
-                if idempotency_key:
-                    existing = self.repository.find_by_idempotency(
-                        user_id, idempotency_key
-                    )
-                    if existing is not None:
-                        if (
-                            existing.question != question
-                            or existing.plan_json != plan.model_dump(mode="json")
-                            or existing.entry_type != entry_type
-                        ):
-                            raise ValueError("IDEMPOTENCY_KEY_CONFLICT")
-                        return existing, self._replay_result(existing)
-                raise exc
+                run = self.repository.create_query(run)
+            except Exception:
+                # Another caller may have won the insert after the initial lookup.
+                if cached := replay():
+                    return cached
+                raise
         started = monotonic()
-        snapshots = {}
+        snapshot_ids: list[str] = []
+
+        def record_agents(snapshots: dict[str, Snapshot]) -> None:
+            snapshot_ids.extend(snapshot.snapshot_id for snapshot in snapshots.values())
+            for task in plan.tasks:
+                snapshot = snapshots[task.task_id]
+                self.repository.create_agent(
+                    AgentRun(
+                        agent_run_id=f"agr_{uuid4().hex}",
+                        query_id=query_id,
+                        task_id=task.task_id,
+                        scene_id=task.scene_id,
+                        revision_id=snapshot.revision_id,
+                        snapshot_id=snapshot.snapshot_id,
+                        knowledge_space_name=snapshot.runtime_config.get("rag", {}).get(
+                            "knowledge_space"
+                        ),
+                        status=RunStatus.RUNNING,
+                        started_at=datetime.now(timezone.utc),
+                    )
+                )
+
         try:
-            if plan.action == "execute":
-                if sql_by_task:
-                    snapshots = self.orchestrator.plan_validator.validate(
-                        plan,
-                        skip_query_spec_for_task_ids=set(sql_by_task),
-                    )
-                else:
-                    snapshots = self.orchestrator.plan_validator.validate(plan)
-                for task in plan.tasks:
-                    snapshot = snapshots[task.task_id]
-                    self.repository.create_agent(
-                        AgentRun(
-                            agent_run_id=f"agr_{uuid4().hex}",
-                            query_id=query_id,
-                            task_id=task.task_id,
-                            scene_id=task.scene_id,
-                            revision_id=snapshot.revision_id,
-                            snapshot_id=snapshot.snapshot_id,
-                            knowledge_space_name=snapshot.runtime_config["rag"].get(
-                                "knowledge_space"
-                            ),
-                            status=RunStatus.RUNNING,
-                            started_at=datetime.now(timezone.utc),
-                        )
-                    )
-            execute_kwargs = {"plan": plan, "engine_resolver": engine_resolver}
-            if max_agents is not None:
-                execute_kwargs["max_agents"] = max_agents
-            if sql_by_task is not None:
-                execute_kwargs["sql_by_task"] = sql_by_task
-            if on_task_event is not None:
-                execute_kwargs["on_task_event"] = on_task_event
-            if on_combine_event is not None:
-                execute_kwargs["on_combine_event"] = on_combine_event
-            if authorized_scene_ids is not None:
-                execute_kwargs["authorized_scene_ids"] = authorized_scene_ids
-                execute_kwargs["is_platform_admin"] = is_platform_admin
-            result = await self.orchestrator.execute(**execute_kwargs)
+            result = await self.orchestrator.execute(
+                plan=plan,
+                engine_resolver=engine_resolver,
+                max_agents=max_agents,
+                sql_agent=sql_agent,
+                sql_by_task=sql_by_task,
+                on_plan_validated=record_agents,
+                on_task_event=on_task_event,
+                on_combine_event=on_combine_event,
+                authorized_scene_ids=authorized_scene_ids,
+                is_platform_admin=is_platform_admin,
+            )
+        except asyncio.CancelledError:
+            self._finish_run(
+                run,
+                QueryRunResult(
+                    status="failed",
+                    errors=[{"code": "QUERY_CANCELLED", "message": "Query cancelled"}],
+                    snapshot_ids=snapshot_ids,
+                ),
+                started,
+            )
+            raise
         except Exception as exc:
             result = QueryRunResult(
                 status="failed",
                 errors=[{"code": type(exc).__name__, "message": str(exc)}],
-                snapshot_ids=[snapshot.snapshot_id for snapshot in snapshots.values()],
+                snapshot_ids=snapshot_ids,
             )
+        return self._finish_run(run, result, started), result
+
+    def _finish_run(
+        self, run: QueryRun, result: QueryRunResult, started: float
+    ) -> QueryRun:
         finished = datetime.now(timezone.utc)
         duration_ms = int((monotonic() - started) * 1000)
         status = RunStatus(result.status)
@@ -196,8 +207,8 @@ class RunExecutionService:
             }
         )
         self.repository.save_query(updated)
-        self._finish_agents(query_id, result, finished, duration_ms)
-        return updated, result
+        self._finish_agents(run.query_id, result, finished, duration_ms)
+        return updated
 
     @staticmethod
     def _replay_result(run: QueryRun) -> QueryRunResult:
@@ -212,12 +223,6 @@ class RunExecutionService:
             clarification=run.clarification,
         )
 
-    def _query_exists(self, query_id: str) -> bool:
-        try:
-            return self.repository.get_query(query_id) is not None
-        except Exception:
-            return False
-
     def _finish_agents(
         self,
         query_id: str,
@@ -227,9 +232,10 @@ class RunExecutionService:
     ) -> None:
         errors_by_task = {item.get("task_id"): item for item in result.errors}
         results_by_task = {item.task_id: item for item in result.results}
+        run_error = errors_by_task.get("_run") or errors_by_task.get(None)
         for agent in self.repository.agents_for_query(query_id):
             scene_result = results_by_task.get(agent.task_id)
-            error = errors_by_task.get(agent.task_id)
+            error = errors_by_task.get(agent.task_id) or run_error
             if scene_result:
                 updated = agent.model_copy(
                     update={

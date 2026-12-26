@@ -1,6 +1,6 @@
 ---
 name: dashboard-data-report
-description: Generate a self-contained HTML dashboard from data with KPIs, charts, detail rows, and formula-based calculation records.
+description: "Generate a self-contained HTML data report / dashboard with KPIs, charts, detail tables, and formula-verified calculations. Use when the user asks for a 数据分析报告、对比分析报告、汇总/专项分析报告、经营分析报告、数据看板 or 可视化报告 based on query results, session CSV datasets, or provided data, even if HTML or dashboard is not mentioned. Not for a plain single-number lookup or a short text answer."
 ---
 
 # Dashboard Data Report

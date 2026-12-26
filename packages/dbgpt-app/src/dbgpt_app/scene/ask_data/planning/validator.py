@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict
 
-from ..query.query_spec import OrderBy, QuerySpec
 from ..query.validator import QuerySpecValidationError, QuerySpecValidator
 from ..schemas.plan import MainAgentPlan
+from ..schemas.snapshot import Snapshot
 from ..snapshot.registry import RegistryLookupError, SceneAgentRegistry
 
 
@@ -37,7 +37,7 @@ class PlanValidator:
         plan: MainAgentPlan,
         *,
         skip_query_spec_for_task_ids: set[str] | None = None,
-    ) -> dict[str, object]:
+    ) -> dict[str, Snapshot]:
         if plan.action != "execute":
             return {}
         skip_query_spec_for_task_ids = skip_query_spec_for_task_ids or set()
@@ -76,16 +76,7 @@ class PlanValidator:
                 continue
             snapshots[task.task_id] = snapshot
             if task.task_id not in skip_query_spec_for_task_ids:
-                spec = QuerySpec(
-                    dimensions=task.dimensions,
-                    metrics=task.metrics,
-                    time_grain=task.time_grain,
-                    time_range=task.time_range,
-                    named_filters=task.named_filters,
-                    filters=task.filters,
-                    order_by=[OrderBy.model_validate(item) for item in task.order_by],
-                    limit=task.limit,
-                )
+                spec = task.query_spec()
                 try:
                     self.query_validator.validate(spec, snapshot)
                 except QuerySpecValidationError as exc:
@@ -104,7 +95,7 @@ class PlanValidator:
                     path="combine.derived_metrics",
                     message=(
                         f"Derived metric is not declared in active Ontology: {derived}"
-                    )
+                    ),
                 )
             )
         if plan.combine and plan.combine.mode in {"compare", "derived"}:

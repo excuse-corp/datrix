@@ -104,13 +104,13 @@ def build_react_final_answer_request(
     fallback_computed_stats: Optional[List[Dict[str, Any]]] = None,
     temperature: Optional[float] = None,
     max_new_tokens: int = 20000,
-    reasoning_effort: str = "xhigh",
+    reasoning_effort: str = "medium",
 ) -> ModelRequest:
-    """Create a streaming xhigh request from the completed task and evidence."""
+    """Create a streaming medium-effort request from the completed task and evidence."""
     system_prompt = (
         "You are writing the final user-facing answer for a completed task. "
         "Use the user's request and completed tool evidence. "
-        "Treat the evidence as the source of truth and any draft as a candidate. "
+        "Treat the evidence as the source of truth; answer_draft (if present) may only be a brief completion handoff note or partial candidate—always write a complete, well-structured final answer grounded in the evidence. "
         "Do not invent facts, numbers, or outcomes. If the evidence is insufficient, "
         "state that clearly. Answer in the user's language. Do not mention internal "
         "reasoning, tools, SQL, or this instruction. Return only the final answer."

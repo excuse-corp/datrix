@@ -143,7 +143,7 @@ const UserIcon: React.FC = () => {
   );
 };
 
-const StepItem: React.FC<{ step: ExecutionStep; isLast: boolean }> = ({ step, isLast }) => {
+const StepItem: React.FC<{ step: ExecutionStep }> = ({ step }) => {
   const config = stepStatusConfig[step.status];
   const duration = step.startTime && step.endTime ? step.endTime - step.startTime : undefined;
 
@@ -160,7 +160,15 @@ const StepItem: React.FC<{ step: ExecutionStep; isLast: boolean }> = ({ step, is
             <span className={config.className}>{config.icon}</span>
           </div>
         </div>
-        {step.error && <div className='mt-1 text-xs text-red-500 truncate'>{step.error}</div>}
+        {step.error && (
+          <div className='mt-1 text-xs text-red-500 truncate'>
+            {typeof step.error === 'string'
+              ? step.error
+              : typeof (step.error as any)?.message === 'string'
+                ? (step.error as any).message
+                : JSON.stringify(step.error)}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -300,8 +308,8 @@ const SessionTurn: React.FC<SessionTurnProps> = ({
 
                 {stepsExpanded && hasSteps && (
                   <div className='mt-2 flex flex-col gap-1.5 pl-2 border-l-2 border-gray-200 dark:border-gray-700'>
-                    {steps.map((step, index) => (
-                      <StepItem key={step.id} step={step} isLast={index === steps.length - 1} />
+                    {steps.map(step => (
+                      <StepItem key={step.id} step={step} />
                     ))}
                   </div>
                 )}

@@ -134,6 +134,46 @@ async def test_scene_sql_prompt_includes_general_predicate_matching_guidance():
     assert "structured identifiers" in prompts[0]
     assert "query-intent words" in prompts[0]
     assert "never apply it blindly to IDs" in prompts[0]
+    assert "Never use SELECT *" in prompts[0]
+
+
+@pytest.mark.asyncio
+async def test_scene_sql_agent_repairs_one_ast_rejection():
+    snapshot = _snapshot_with_sql_schema()
+    prompts: list[str] = []
+
+    async def generate(prompt: str) -> str:
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            return "SELECT * FROM dbo.vw_contracts"
+        return "SELECT project_name FROM dbo.vw_contracts"
+
+    sql = await SceneQueryAgent(generate).build_sql(
+        snapshot, "查询项目名称", dialect="postgresql"
+    )
+
+    assert sql == "SELECT project_name FROM dbo.vw_contracts"
+    assert len(prompts) == 2
+    assert "Previous Attempt Rejected" in prompts[1]
+    assert "SELECT * is not allowed" in prompts[1]
+
+
+@pytest.mark.asyncio
+async def test_scene_sql_agent_stops_after_one_repair_attempt():
+    snapshot = _snapshot_with_sql_schema()
+    prompts: list[str] = []
+
+    async def generate(prompt: str) -> str:
+        prompts.append(prompt)
+        return "SELECT * FROM dbo.vw_contracts"
+
+    with pytest.raises(SceneQueryAgentError) as exc_info:
+        await SceneQueryAgent(generate).build_sql(
+            snapshot, "查询项目名称", dialect="postgresql"
+        )
+
+    assert exc_info.value.code == "SCENE_SQL_INVALID"
+    assert len(prompts) == 2
 
 
 @pytest.mark.asyncio
@@ -350,3 +390,272 @@ def _snapshot_with_sql_schema():
             },
         }
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    ["SELECT project_name FROM other_view", "DELETE FROM dbo.vw_contracts", None],
+)
+async def test_sql_policy_and_provider_failures_do_not_trigger_repair(response):
+    calls = []
+
+    async def generate(prompt):
+        calls.append(prompt)
+        if response is None:
+            raise RuntimeError("unavailable")
+        return response
+
+    with pytest.raises(SceneQueryAgentError) as error:
+        await SceneQueryAgent(generate).build_sql(_snapshot_with_sql_schema(), "项目")
+    assert not error.value.repairable
+    assert len(calls) == 1
+
+
+def test_sql_context_places_question_last_and_deduplicates_documented_columns():
+    from copy import deepcopy
+    from dbgpt_app.scene.ask_data.agents.context import build_scene_sql_context
+
+    base = _snapshot_with_sql_schema()
+    runtime = deepcopy(base.runtime_config)
+    all_cols = runtime["schema"]["columns"]
+    dict_lines = ["| 字段 | 类型 | 说明 |", "|---|---|---|"] + [
+        f"| `{c['name']}` | {c['data_type']} | {c.get('comment') or ''} |"
+        for c in all_cols
+    ]
+    runtime["documents"] = {
+        "data_dictionary_md": "\n".join(dict_lines),
+        "business_semantics_md": "开放格式语义说明，原样保留。",
+    }
+    covered = base.model_copy(update={"runtime_config": runtime})
+
+    ctx_a = build_scene_sql_context(covered, "第一个问题", dialect="postgresql")
+    ctx_b = build_scene_sql_context(covered, "第二个不同的问题", dialect="postgresql")
+    marker = "## Scene SQL Agent Task\n"
+    assert ctx_a.index("## Full Business Semantic Document") < ctx_a.index(marker)
+    assert ctx_a.split(marker, 1)[0] == ctx_b.split(marker, 1)[0]
+    assert "开放格式语义说明，原样保留。" in ctx_a
+    assert "## Columns\n" not in ctx_a
+    assert "## Additional Columns" not in ctx_a
+
+    # Partially documented dictionary: keep only missing columns under Additional Columns
+    partial_runtime = deepcopy(runtime)
+    partial_runtime["documents"]["data_dictionary_md"] = (
+        "| 字段 | 类型 | 说明 |\n"
+        "|---|---|---|\n"
+        "| `project_name` | varchar(255) | 项目名称 |\n"
+    )
+    partial = base.model_copy(update={"runtime_config": partial_runtime})
+    ctx_partial = build_scene_sql_context(partial, "查询项目", dialect="postgresql")
+    assert "## Columns\n" not in ctx_partial
+    assert "## Additional Columns" in ctx_partial
+    extra = ctx_partial.split("## Additional Columns", 1)[1].split(
+        "## Full Business Semantic Document", 1
+    )[0]
+    assert "department_name" in extra
+    assert "winning_bidder" in extra
+    assert "project_name" not in extra
+
+    # Empty or prose-only dictionary: preserve full ## Columns section
+    prose_runtime = deepcopy(runtime)
+    prose_runtime["documents"]["data_dictionary_md"] = "仅有一段无表格的说明。"
+    prose = base.model_copy(update={"runtime_config": prose_runtime})
+    ctx_prose = build_scene_sql_context(prose, "查询项目", dialect="postgresql")
+    assert "## Columns\n" in ctx_prose
+    assert "## Additional Columns" not in ctx_prose
+    assert "project_name" in ctx_prose
+
+
+@pytest.mark.asyncio
+async def test_scene_sql_agent_disables_thinking_first_and_escalates_to_medium_on_retry():
+    snapshot = _snapshot_with_sql_schema()
+    recorded_efforts: list[str] = []
+
+    async def generate_spec(prompt: str) -> str:
+        raise AssertionError("generate_sql should be used instead of generate")
+
+    async def generate_sql(prompt: str, *, reasoning_effort: str = "none") -> str:
+        recorded_efforts.append(reasoning_effort)
+        if len(recorded_efforts) == 1:
+            return "SELECT * FROM dbo.vw_contracts"
+        return "SELECT project_name FROM dbo.vw_contracts"
+
+    sql = await SceneQueryAgent(
+        generate_spec, generate_sql=generate_sql
+    ).build_sql(snapshot, "查询项目名称", dialect="postgresql")
+
+    assert sql == "SELECT project_name FROM dbo.vw_contracts"
+    assert recorded_efforts == ["none", "medium"]
+
+
+@pytest.mark.asyncio
+async def test_scene_sql_agent_normalizes_postgres_ilike_function_call():
+    snapshot = _snapshot_with_sql_schema()
+    calls: list[str] = []
+
+    async def generate_sql(prompt: str, *, reasoning_effort: str = "none") -> str:
+        calls.append(reasoning_effort)
+        return (
+            "SELECT project_name FROM dbo.vw_contracts "
+            "WHERE ILIKE(department_name, '%韩爱华%')"
+        )
+
+    sql = await SceneQueryAgent(generate_sql, generate_sql=generate_sql).build_sql(
+        snapshot, "韩爱华项目", dialect="postgresql"
+    )
+    assert calls == ["none"]
+    assert "ILIKE(" not in sql
+    assert "department_name ILIKE '%韩爱华%'" in sql
+
+
+@pytest.mark.asyncio
+async def test_scene_sql_agent_repair_sql_uses_medium_effort_and_includes_db_error():
+    snapshot = _snapshot_with_sql_schema()
+    seen: list[tuple[str, str]] = []
+
+    async def generate_sql(prompt: str, *, reasoning_effort: str = "none") -> str:
+        seen.append((reasoning_effort, prompt))
+        return "SELECT project_name FROM dbo.vw_contracts WHERE department_name ILIKE '%韩爱华%'"
+
+    repaired = await SceneQueryAgent(
+        generate_sql, generate_sql=generate_sql
+    ).repair_sql(
+        snapshot,
+        "韩爱华项目",
+        failed_sql="SELECT project_name FROM dbo.vw_contracts WHERE BAD_FN(department_name)",
+        error_message="UndefinedFunction: function bad_fn(character varying) does not exist",
+        dialect="postgresql",
+    )
+    assert "department_name ILIKE" in repaired
+    assert len(seen) == 1
+    assert seen[0][0] == "medium"
+    assert "Previous SQL Execution Failed" in seen[0][1]
+    assert "UndefinedFunction" in seen[0][1]
+
+
+@pytest.mark.asyncio
+async def test_scene_sql_agent_parses_fenced_json_and_dialect_blocks():
+    snapshot = _snapshot_with_sql_schema()
+    responses = [
+        '```json\n{"sql": "SELECT project_name FROM dbo.vw_contracts WHERE department_name ILIKE \'%潘峣%\' ORDER BY project_name DESC"}\n```',
+        '```postgresql\nSELECT project_name FROM dbo.vw_contracts WHERE department_name ILIKE \'%谢晋%\';\n```',
+        '以下是生成的查询语句：\n```json\n{"sql": "```sql\\nSELECT project_name FROM dbo.vw_contracts\\n```"}\n```',
+    ]
+    for raw in responses:
+        async def _gen(_prompt: str, *, _raw: str = raw, reasoning_effort: str = "none") -> str:
+            return _raw
+
+        sql = await SceneQueryAgent(_gen, generate_sql=_gen).build_sql(
+            snapshot, "查询项目", dialect="postgresql"
+        )
+        assert sql.startswith("SELECT project_name FROM dbo.vw_contracts")
+@pytest.mark.asyncio
+async def test_scene_selector_prompt_places_sorted_snapshots_before_question_without_reason():
+    snap_b = build_test_snapshot("zebra_scene", "rev-1")
+    snap_a = build_test_snapshot("alpha_scene", "rev-1")
+    prompts: list[str] = []
+
+    async def generate(prompt: str, *, reasoning_effort: str = "none") -> str:
+        prompts.append(prompt)
+        return '{"scene_ids":["alpha_scene"]}'
+
+    agent = SceneQueryAgent(generate)
+    await agent.select_scenes([snap_b, snap_a], "问题一", max_scenes=5)
+    await agent.select_scenes([snap_a, snap_b], "问题二", max_scenes=5)
+
+    assert len(prompts) == 2
+    p0, p1 = prompts
+    assert p0.index("## Available Scene Snapshots") < p0.index("## User Question")
+    assert p0.index('"alpha_scene"') < p0.index('"zebra_scene"')
+    assert '"reason"' not in p0
+    prefix0 = p0.split("## User Question", 1)[0]
+    prefix1 = p1.split("## User Question", 1)[0]
+    assert prefix0 == prefix1
+
+
+@pytest.mark.asyncio
+async def test_scene_selector_disables_thinking_by_default_and_succeeds_in_one_call():
+    snapshot = build_test_snapshot("contracts", "rev-1")
+    efforts: list[str] = []
+
+    async def generate(_prompt: str, *, reasoning_effort: str = "none") -> str:
+        efforts.append(reasoning_effort)
+        return '{"scene_ids":["contracts"]}'
+
+    selected = await SceneQueryAgent(generate).select_scenes(
+        [snapshot], "查询合同金额", max_scenes=3
+    )
+
+    assert selected == ["contracts"]
+    assert efforts == ["none"]
+
+
+@pytest.mark.asyncio
+async def test_scene_selector_escalates_to_medium_when_first_attempt_empty():
+    snapshot = build_test_snapshot("contracts", "rev-1")
+    efforts: list[str] = []
+    responses = iter(['{"scene_ids":[]}', '{"scene_ids":["contracts"]}'])
+
+    async def generate(_prompt: str, *, reasoning_effort: str = "none") -> str:
+        efforts.append(reasoning_effort)
+        return next(responses)
+
+    selected = await SceneQueryAgent(generate).select_scenes(
+        [snapshot], "模糊跨场景问题", max_scenes=3
+    )
+
+    assert selected == ["contracts"]
+    assert efforts == ["none", "medium"]
+
+
+@pytest.mark.asyncio
+async def test_scene_selector_escalates_to_medium_when_first_attempt_invalid_json():
+    snapshot = build_test_snapshot("contracts", "rev-1")
+    efforts: list[str] = []
+    responses = iter(["not valid json", '{"scene_ids":["contracts"]}'])
+
+    async def generate(_prompt: str, *, reasoning_effort: str = "none") -> str:
+        efforts.append(reasoning_effort)
+        return next(responses)
+
+    selected = await SceneQueryAgent(generate).select_scenes(
+        [snapshot], "查询合同金额", max_scenes=3
+    )
+
+    assert selected == ["contracts"]
+    assert efforts == ["none", "medium"]
+
+
+@pytest.mark.asyncio
+async def test_scene_selector_returns_empty_when_both_attempts_empty():
+    snapshot = build_test_snapshot("contracts", "rev-1")
+    efforts: list[str] = []
+
+    async def generate(_prompt: str, *, reasoning_effort: str = "none") -> str:
+        efforts.append(reasoning_effort)
+        return '{"scene_ids":[]}'
+
+    selected = await SceneQueryAgent(generate).select_scenes(
+        [snapshot], "今天天气怎么样", max_scenes=3
+    )
+
+    assert selected == []
+    assert efforts == ["none", "medium"]
+
+
+@pytest.mark.asyncio
+async def test_scene_selector_does_not_escalate_on_provider_error():
+    snapshot = build_test_snapshot("contracts", "rev-1")
+    efforts: list[str] = []
+
+    async def generate(_prompt: str, *, reasoning_effort: str = "none") -> str:
+        efforts.append(reasoning_effort)
+        raise RuntimeError("upstream timeout")
+
+    with pytest.raises(SceneQueryAgentError) as exc_info:
+        await SceneQueryAgent(generate).select_scenes(
+            [snapshot], "查询合同金额", max_scenes=3
+        )
+
+    assert exc_info.value.code == "SCENE_ROUTER_UNAVAILABLE"
+    assert efforts == ["none"]

@@ -15,10 +15,11 @@ from collections import Counter
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Sequence
 
 from dbgpt.agent.resource.tool.base import tool
 
+from dbgpt_app.scene.ask_data.planning.sql import route_sql_plan
 from dbgpt_app.scene.ask_data.security import AskDataPrincipal
 
 logger = logging.getLogger(__name__)
@@ -310,7 +311,7 @@ def _prepare_agent_observation_evidence(
             "（如总量、金额汇总、阶段/负责人/分类分布、TopN、空值或异常核对等）；"
             "若 ontology_context_for_analysis 提供了已确认指标口径或已返回列的计算避坑禁忌，请严格遵守"
             "（未给出官方指标时请围绕用户问题自主发挥），"
-            "立即调用 code_interpreter 读取 CSV 精确计算后再调用 terminate 输出分析结论。"
+            "请调用 code_interpreter 读取 CSV 精确计算，再基于计算结果继续完成用户请求的后续步骤。"
             "严禁在思考中心算多行加总，严禁仅告知用户下载 CSV 而不做分析；不要用相同问题再次调用 ask_data_query。"
         )
     return view
@@ -448,10 +449,7 @@ def _capability_items(principal: AskDataPrincipal) -> list[dict[str, Any]]:
     from dbgpt_app.scene.ask_data.api import scenes
 
     items: list[dict[str, Any]] = []
-    authorizer = getattr(scenes, "_authorizer", None)
-    for snapshot in scenes._snapshot_service.active_snapshots():
-        if authorizer is not None and not principal.can_access_scene(snapshot.scene_id):
-            continue
+    for snapshot in scenes.visible_active_snapshots(principal):
         projection = snapshot.routing_projection
         items.append(
             {
@@ -464,17 +462,62 @@ def _capability_items(principal: AskDataPrincipal) -> list[dict[str, Any]]:
     return items
 
 
+def _normalize_scoped_scene_ids(
+    scoped_scene_ids: Iterable[str] | None,
+) -> tuple[str, ...]:
+    if not scoped_scene_ids:
+        return ()
+    seen: list[str] = []
+    for raw in scoped_scene_ids:
+        scene_id = str(raw or "").strip()
+        if scene_id and scene_id not in seen:
+            seen.append(scene_id)
+    return tuple(seen)
+
+
+def _visible_scoped_snapshots(
+    principal: AskDataPrincipal,
+    scoped_scene_ids: Iterable[str] | None = None,
+) -> list[Any]:
+    from dbgpt_app.scene.ask_data.api import scenes
+
+    snapshots = scenes.visible_active_snapshots(principal)
+    normalized_scope = _normalize_scoped_scene_ids(scoped_scene_ids)
+    if not normalized_scope:
+        return snapshots
+    by_id = {snapshot.scene_id: snapshot for snapshot in snapshots}
+    return [by_id[scene_id] for scene_id in normalized_scope if scene_id in by_id]
+
+
 def ask_data_capability_summary(
-    principal: AskDataPrincipal, question: str | None = None
+    principal: AskDataPrincipal,
+    question: str | None = None,
+    *,
+    scoped_scene_ids: Sequence[str] | None = None,
 ) -> str:
     del question
     items = _capability_items(principal)
-    if not items:
-        return "当前用户没有可用的已发布业务问数场景。"
-    lines = [
-        "可用业务问数场景介绍（只能通过 ask_data_query 查询；"
-        "ask_data_query 支持单次自动路由并并行查询多个相关场景）："
-    ]
+    normalized_scope = _normalize_scoped_scene_ids(scoped_scene_ids)
+    if normalized_scope:
+        by_id = {
+            str(item.get("scene_id")): item
+            for item in items
+            if item.get("scene_id")
+        }
+        items = [by_id[scene_id] for scene_id in normalized_scope if scene_id in by_id]
+        if not items:
+            return "用户指定的业务问数场景当前不可用或无访问权限。"
+        lines = [
+            "用户本次已手动限定业务问数场景（只能通过 ask_data_query 在以下指定场景内查询，"
+            "不得超出指定范围调用其他场景）："
+        ]
+    else:
+        if not items:
+            return "当前用户没有可用的已发布业务问数场景。"
+        lines = [
+            "可用业务问数场景介绍（只能通过 ask_data_query 查询；"
+            "ask_data_query 支持单次自动路由并并行查询多个相关场景）："
+        ]
     for item in items:
         introduction = str(item.get("description") or "").strip()
         lines.append(
@@ -523,22 +566,23 @@ def _scene_display_name(scene_id: str, snapshot: Any | None = None) -> str:
     return scene_id
 
 
-def _task_id(task: Any) -> str:
-    return str(getattr(task, "task_id", None) or getattr(task, "scene_id", "unknown"))
-
-
 def _normalize_ask_data_question(question: str) -> str:
     return " ".join(question.split())
 
 
 def _ask_data_idempotency_key(
-    react_state: dict[str, Any], user_id: str, normalized_question: str
+    react_state: dict[str, Any],
+    user_id: str,
+    normalized_question: str,
+    scoped_scene_ids: Sequence[str] | None = None,
 ) -> str:
     conversation_id = str(react_state.get("conv_id") or "anonymous")
     turn_id = str(react_state.get("turn_id") or "unknown-turn")
+    normalized_scope = _normalize_scoped_scene_ids(scoped_scene_ids)
+    scope_suffix = f"\n{','.join(normalized_scope)}" if normalized_scope else ""
     fingerprint = uuid.uuid5(
         uuid.NAMESPACE_URL,
-        f"{user_id}\n{conversation_id}\n{turn_id}\n{normalized_question}",
+        f"{user_id}\n{conversation_id}\n{turn_id}\n{normalized_question}{scope_suffix}",
     ).hex
     return f"react-{fingerprint}"
 
@@ -582,11 +626,12 @@ def make_ask_data_tools(
     stream_callback: Callable[[str, dict[str, Any]], Awaitable[None]],
     principal: AskDataPrincipal,
     scene_query_agent: "SceneQueryAgent | None" = None,
-    max_parallel_scene_agents: int = 5,
     max_result_tokens: int | None = None,
+    scoped_scene_ids: Sequence[str] | None = None,
 ):
     """Build constrained AskData tools for a single generic-chat request."""
 
+    normalized_scope = _normalize_scoped_scene_ids(scoped_scene_ids)
     successful_results: dict[str, dict[str, Any]] = {}
 
     @tool(
@@ -609,7 +654,7 @@ def make_ask_data_tools(
             },
             "reply_after_query": {
                 "type": "boolean",
-                "description": "本次查询覆盖用户完整问题，查完即可回复时设为 true。",
+                "description": "仅当本次查询本身即完成用户全部请求、无需任何后续计算、工具或技能步骤时设为 true。",
                 "required": False,
             },
         },
@@ -628,7 +673,12 @@ def make_ask_data_tools(
                 ensure_ascii=False,
             )
 
-        cached = successful_results.get(normalized_question)
+        cache_key = (
+            f"{','.join(normalized_scope)}\n{normalized_question}"
+            if normalized_scope
+            else normalized_question
+        )
+        cached = successful_results.get(cache_key)
         if cached is not None:
             if reply_after_query is True:
                 react_state["ask_data_reply_call_id"] = cached["call_id"]
@@ -638,7 +688,7 @@ def make_ask_data_tools(
                     "reused": True,
                     "query_complete": True,
                     "next_action": (
-                        "相同问题已在本轮成功查询。直接使用当前结果回答用户，"
+                        "相同问题已在本轮成功查询。请直接复用当前结果继续后续步骤，"
                         "不要再次调用 ask_data_query。"
                     ),
                 }
@@ -744,7 +794,11 @@ def make_ask_data_tools(
             "routing",
             status="running",
             title="正在语义选择业务场景",
-            detail="基于用户问题和场景 Snapshot 进行判断",
+            detail=(
+                "基于用户指定的业务场景范围和问题进行判断"
+                if normalized_scope
+                else "基于用户问题和场景 Snapshot 进行判断"
+            ),
             started_at=routing_started_at,
             started_monotonic=routing_started,
         )
@@ -753,9 +807,12 @@ def make_ask_data_tools(
         formatting_started: float | None = None
         formatting_started_at: str | None = None
         try:
-            plan = await _route_ask_data_plan(
+            candidate_snapshots = _visible_scoped_snapshots(
+                principal, normalized_scope or None
+            )
+            plan = await route_sql_plan(
                 normalized_question,
-                principal=principal,
+                snapshots=candidate_snapshots,
                 scene_query_agent=scene_query_agent,
                 max_scenes=10,
             )
@@ -801,15 +858,6 @@ def make_ask_data_tools(
                 ),
             )
             routing_terminal = True
-            sql_by_task = await _build_scene_sqls(
-                plan,
-                scene_query_agent,
-                stream_callback=call_stream_callback,
-                max_parallel_scene_agents=_scene_agent_parallelism(
-                    scenes, max_parallel_scene_agents
-                ),
-                call_id=call_id,
-            )
 
             async def on_sql_task_event(event: dict[str, Any]) -> None:
                 scene_id = str(event.get("scene_id") or "unknown")
@@ -817,20 +865,23 @@ def make_ask_data_tools(
                 status = str(event.get("status") or "running")
                 result = event.get("result") or {}
                 error = event.get("error")
+                stage = event.get("stage", "sql_exec")
+                generating = stage == "sql_gen"
+                action = "生成" if generating else "执行"
                 if status == "running":
-                    title = f"正在执行 SQL：{scene_name}"
-                    detail = "正在查询业务数据"
+                    title = f"正在{action} SQL：{scene_name}"
+                    detail = "读取场景语义并生成查询语句" if generating else "正在查询业务数据"
                 elif status == "done":
-                    title = f"SQL 执行成功：{scene_name}"
-                    detail = f"{result.get('row_count', 0)} 行"
+                    title = f"SQL {action}成功：{scene_name}"
+                    detail = "已通过绑定表/视图校验" if generating else f"{result.get('row_count', 0)} 行"
                 elif status == "cancelled":
-                    title = f"SQL 执行已取消：{scene_name}"
+                    title = f"SQL {action}已取消：{scene_name}"
                     detail = "查询已取消"
                 else:
-                    title = f"SQL 执行失败：{scene_name}"
+                    title = f"SQL {action}失败：{scene_name}"
                     detail = str((error or {}).get("message") or "查询失败")
                 await emit_stage(
-                    "sql_exec",
+                    stage,
                     status=status,
                     title=title,
                     detail=detail,
@@ -879,12 +930,15 @@ def make_ask_data_tools(
                 request_id=f"react_{uuid.uuid4().hex}",
                 conversation_id=react_state.get("conv_id"),
                 idempotency_key=_ask_data_idempotency_key(
-                    react_state, principal.user_id, normalized_question
+                    react_state,
+                    principal.user_id,
+                    normalized_question,
+                    normalized_scope or None,
                 ),
                 engine_resolver=scenes._default_engine_resolver,
                 max_agents=10,
                 entry_type="main_agent",
-                sql_by_task=sql_by_task,
+                sql_agent=scene_query_agent,
                 on_task_event=on_sql_task_event,
                 on_combine_event=on_combine_event,
                 authorized_scene_ids=sorted(principal.scene_ids),
@@ -968,6 +1022,7 @@ def make_ask_data_tools(
         payload["call_id"] = call_id
         clarification = payload.get("clarification")
         materialized_datasets: list[dict[str, Any]] = []
+        formatting_failed = False
         if payload.get("status") == "clarification_required" and clarification:
             react_state["ask_data_pending_query_id"] = payload.get("query_id")
             await call_stream_callback(
@@ -1001,6 +1056,7 @@ def make_ask_data_tools(
                 if reply_after_query is True:
                     react_state["ask_data_reply_call_id"] = call_id
             except Exception as exc:
+                formatting_failed = True
                 payload["status"] = "failed"
                 payload.setdefault("errors", []).append(
                     {"code": type(exc).__name__, "message": str(exc)}
@@ -1069,7 +1125,7 @@ def make_ask_data_tools(
         if (
             formatting_started is not None
             and formatting_started_at is not None
-            and payload.get("status") != "failed"
+            and not formatting_failed
         ):
             await emit_stage(
                 "formatting",
@@ -1090,33 +1146,27 @@ def make_ask_data_tools(
             except Exception:
                 cached_content = None
             if isinstance(cached_content, dict):
-                successful_results[normalized_question] = {
+                successful_results[cache_key] = {
                     "call_id": call_id,
                     "query_id": payload.get("query_id"),
                     "content": cached_content,
                 }
-        query_status = (
-            "done"
-            if payload.get("status")
-            in {"succeeded", "partial_succeeded", "clarification_required"}
-            else "failed"
-        )
+        titles = {
+            "succeeded": "业务问数完成",
+            "partial_succeeded": "业务问数部分完成",
+            "clarification_required": "需要补充查询条件",
+        }
+        query_status = "done" if payload.get("status") in titles else "failed"
+        title = titles.get(payload.get("status"), "业务问数失败")
+        if query_status == "failed" and any(
+            isinstance(e, dict) and e.get("code") == "QUERY_TOO_BROAD"
+            for e in (payload.get("errors") or [])
+        ):
+            title = "查询数据量过大，已保护性阻断"
         await emit_stage(
             "query",
             status=query_status,
-            title=(
-                "查询数据量过大，已保护性阻断"
-                if query_status == "failed"
-                and any(
-                    isinstance(e, dict) and e.get("code") == "QUERY_TOO_BROAD"
-                    for e in (payload.get("errors") or [])
-                )
-                else "业务问数失败"
-                if query_status == "failed"
-                else "需要补充查询条件"
-                if payload.get("status") == "clarification_required"
-                else "业务问数完成"
-            ),
+            title=title,
             detail=str(payload.get("status") or "completed"),
             started_at=query_started_at,
             started_monotonic=query_started,
@@ -1168,7 +1218,10 @@ def make_ask_data_tools(
                 "chunks": [
                     {
                         "output_type": "text",
-                        "content": ask_data_capability_summary(principal),
+                        "content": ask_data_capability_summary(
+                            principal,
+                            scoped_scene_ids=normalized_scope or None,
+                        ),
                     }
                 ]
             },
@@ -1176,194 +1229,6 @@ def make_ask_data_tools(
         )
 
     return ask_data_query, ask_data_capabilities
-
-
-async def _route_ask_data_plan(
-    question: str,
-    *,
-    principal: AskDataPrincipal,
-    scene_query_agent: "SceneQueryAgent | None",
-    max_scenes: int,
-) -> "MainAgentPlan":
-    from dbgpt_app.scene.ask_data.schemas.plan import (
-        CombinePlan,
-        MainAgentPlan,
-        PlanTask,
-    )
-    from dbgpt_app.scene.ask_data.snapshot.runtime import query_metrics
-
-    normalized_question = question.strip()
-    if not normalized_question:
-        return MainAgentPlan(
-            action="reject",
-            reason_code="EMPTY_QUESTION",
-            message="Question is empty",
-        )
-    if scene_query_agent is None:
-        return MainAgentPlan(
-            action="reject",
-            reason_code="SCENE_ROUTER_UNAVAILABLE",
-            message="场景路由 Agent 暂时不可用。",
-        )
-
-    snapshots = _visible_active_snapshots(principal)
-    if not snapshots:
-        return MainAgentPlan(
-            action="reject",
-            reason_code="NO_MATCHING_SCENE",
-            message="No active Scene matches the question",
-        )
-    try:
-        scene_ids = await scene_query_agent.select_scenes(
-            snapshots, normalized_question, max_scenes=max_scenes
-        )
-    except Exception as exc:
-        return MainAgentPlan(
-            action="reject",
-            reason_code="SCENE_ROUTER_UNAVAILABLE",
-            message=f"Scene router failed: {exc}",
-        )
-    if not scene_ids:
-        return MainAgentPlan(
-            action="reject",
-            reason_code="NO_MATCHING_SCENE",
-            message="No active Scene matches the question",
-        )
-    snapshots_by_id = {snapshot.scene_id: snapshot for snapshot in snapshots}
-    tasks = []
-    for scene_id in scene_ids[:max_scenes]:
-        snapshot = snapshots_by_id[scene_id]
-        metrics = query_metrics(snapshot)
-        metric_key = (
-            metrics[0].get("key")
-            if metrics and isinstance(metrics[0], dict) and metrics[0].get("key")
-            else "count_rows"
-        )
-        tasks.append(
-            PlanTask(
-                task_id=f"route_{scene_id}",
-                scene_id=scene_id,
-                question=normalized_question,
-                metrics=[metric_key],
-            )
-        )
-    return MainAgentPlan(
-        action="execute",
-        combine=CombinePlan(mode="separate"),
-        tasks=tasks,
-    )
-
-
-def _visible_active_snapshots(principal: AskDataPrincipal):
-    from dbgpt_app.scene.ask_data.api import scenes
-
-    authorizer = getattr(scenes, "_authorizer", None)
-    snapshots = []
-    for snapshot in scenes._snapshot_service.active_snapshots():
-        if authorizer is not None and not principal.can_access_scene(snapshot.scene_id):
-            continue
-        snapshots.append(snapshot)
-    return snapshots
-
-
-async def _build_scene_sqls(
-    plan: "MainAgentPlan",
-    scene_query_agent: "SceneQueryAgent | None",
-    *,
-    stream_callback: Callable[[str, dict[str, Any]], Awaitable[None]],
-    call_id: str | None = None,
-    max_parallel_scene_agents: int = 5,
-) -> dict[str, str]:
-    if scene_query_agent is None or plan.action != "execute":
-        return {}
-    if len(plan.tasks) > 10:
-        raise ValueError("TOO_MANY_TASKS")
-
-    from dbgpt_app.scene.ask_data.api import scenes
-
-    semaphore = Semaphore(max(1, min(max_parallel_scene_agents, 10)))
-
-    async def build_task(task):
-        task_started = monotonic()
-        task_started_at = _utc_now()
-        scene_name = _scene_display_name(task.scene_id)
-        task_id = _task_id(task)
-        node_id = _stage_node_id(call_id or "internal", "sql_gen", task_id)
-
-        async def emit(status: str, title: str, detail: str, **extra: Any) -> None:
-            terminal = status != "running"
-            await stream_callback(
-                "ask_data.stage",
-                {
-                    **({"call_id": call_id} if call_id else {}),
-                    "schema_version": 2,
-                    "node_id": node_id,
-                    "parent_node_id": _stage_node_id(call_id or "internal", "query"),
-                    "stage": "sql_gen",
-                    "scope": "task",
-                    "task_id": task_id,
-                    "scene_id": str(task.scene_id),
-                    "scene_name": scene_name,
-                    "status": status,
-                    "title": title,
-                    "detail": detail,
-                    "started_at": task_started_at,
-                    "ended_at": _utc_now() if terminal else None,
-                    "duration_ms": _duration_ms(task_started) if terminal else None,
-                    "result": None,
-                    "error": None,
-                    **extra,
-                },
-            )
-
-        await emit(
-            "running",
-            f"正在生成 SQL：{scene_name}",
-            "读取场景语义并生成查询语句",
-        )
-        try:
-            snapshot = scenes._snapshot_service.active(task.scene_id)
-            if snapshot is None:
-                raise ValueError("SCENE_NOT_ACTIVE")
-            scene_name = _scene_display_name(task.scene_id, snapshot)
-            async with semaphore:
-                schema = snapshot.runtime_config.get("schema", {})
-                dialect = schema.get("dialect") if isinstance(schema, dict) else None
-                sql = await scene_query_agent.build_sql(
-                    snapshot, task.question, dialect=dialect
-                )
-            await emit(
-                "done",
-                f"SQL 生成成功：{scene_name}",
-                "已通过绑定表/视图校验",
-                scene_name=scene_name,
-                result={"generated": True, "validated": True},
-            )
-            return task_id, sql
-        except Exception as exc:
-            await emit(
-                "failed",
-                f"SQL 生成失败：{scene_name}",
-                str(exc),
-                scene_name=scene_name,
-                error={"code": type(exc).__name__, "message": str(exc)},
-            )
-            raise
-        except CancelledError:
-            await emit(
-                "cancelled",
-                f"SQL 生成已取消：{scene_name}",
-                "查询已取消",
-            )
-            raise
-
-    outcomes = await gather(
-        *(build_task(task) for task in plan.tasks), return_exceptions=True
-    )
-    errors = [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
-    if errors:
-        raise errors[0]
-    return dict(outcomes)
 
 
 def _main_agent_result_content(
@@ -1495,8 +1360,10 @@ def _build_main_agent_result(
     if payload.get("status") == "succeeded":
         compact["query_complete"] = True
         compact["next_action"] = (
-            "本次业务查询已成功完成。直接基于这些结果回答用户；"
-            "不要用相同问题再次调用 ask_data_query。"
+            "本次业务查询已成功完成，不要用相同问题再次调用 ask_data_query。"
+            "若无需再调用其他工具或技能（例如无需通过 html_interpreter 生成 HTML 报告），"
+            "调用 terminate 时仅在 result 中给出 1 句简短交接说明（不超过 100 字，不要撰写完整长文、表格或数据口径），"
+            "系统会自动结合查询结果、完整本体分析规则与数据口径流式生成最终回复。"
         )
     ontology_kwargs = {
         "scene_ids": scene_ids,
@@ -1703,7 +1570,6 @@ async def reply_to_ask_data_query(
     principal: AskDataPrincipal,
     conversation_id: str,
     scene_query_agent: "SceneQueryAgent | None" = None,
-    max_parallel_scene_agents: int = 5,
 ) -> dict[str, Any]:
     """Continue an AskData clarification without re-entering generic ReAct."""
     from dbgpt_app.scene.ask_data.api import scenes
@@ -1726,25 +1592,14 @@ async def reply_to_ask_data_query(
         }
     question = f"{existing.question}\n补充信息：{answer.strip()}"
     try:
-        plan = await _route_ask_data_plan(
+        plan = await route_sql_plan(
             question,
-            principal=principal,
+            snapshots=scenes.visible_active_snapshots(principal),
             scene_query_agent=scene_query_agent,
             max_scenes=10,
         )
         scenes._require_plan_scene_access(principal, plan)
 
-        async def noop_stream(_event_type: str, _payload: dict[str, Any]) -> None:
-            return None
-
-        sql_by_task = await _build_scene_sqls(
-            plan,
-            scene_query_agent,
-            stream_callback=noop_stream,
-            max_parallel_scene_agents=_scene_agent_parallelism(
-                scenes, max_parallel_scene_agents
-            ),
-        )
         query, result = await scenes.get_run_service().execute(
             question=question,
             plan=plan,
@@ -1755,7 +1610,7 @@ async def reply_to_ask_data_query(
             engine_resolver=scenes._default_engine_resolver,
             max_agents=10,
             entry_type="main_agent",
-            sql_by_task=sql_by_task,
+            sql_agent=scene_query_agent,
             authorized_scene_ids=sorted(principal.scene_ids),
             is_platform_admin=principal.is_platform_admin,
             authz_version=principal.authz_version,
@@ -1805,13 +1660,6 @@ async def _apply_scene_query_agent(
 
     tasks = await gather(*(build_task(task) for task in plan.tasks))
     return plan.model_copy(update={"tasks": tasks})
-
-
-def _scene_agent_parallelism(scenes: Any, fallback: int) -> int:
-    """Keep LLM planning concurrency aligned with the query-task limit."""
-    orchestrator = getattr(scenes.get_run_service(), "orchestrator", None)
-    configured = getattr(orchestrator, "max_parallel_tasks", fallback)
-    return max(1, min(int(configured), 10))
 
 
 __all__ = [

@@ -139,8 +139,18 @@ class SafeSceneQueryExecutor:
         if dialect_name not in {"postgres", "postgresql"}:
             return None
         try:
-            explain_sql = f"EXPLAIN (FORMAT JSON) {compiled.sql}"
-            row = connection.execute(text(explain_sql), compiled.parameters).fetchone()
+            # Run EXPLAIN inside a SAVEPOINT so any planner/SQL error rolls back
+            # only the EXPLAIN probe instead of aborting the outer PG transaction.
+            savepoint = (
+                connection.begin_nested()
+                if hasattr(connection, "begin_nested")
+                else nullcontext()
+            )
+            with savepoint:
+                explain_sql = f"EXPLAIN (FORMAT JSON) {compiled.sql}"
+                row = connection.execute(
+                    text(explain_sql), compiled.parameters
+                ).fetchone()
             if not row:
                 return None
             raw_plan = row[0]
@@ -209,9 +219,15 @@ class SafeSceneQueryExecutor:
                 timeout_ms = max(1000, int(timeout_seconds * 1000))
                 if dialect_name in {"postgres", "postgresql"}:
                     try:
-                        connection.execute(
-                            text(f"SET LOCAL statement_timeout = {timeout_ms}")
+                        savepoint = (
+                            connection.begin_nested()
+                            if hasattr(connection, "begin_nested")
+                            else nullcontext()
                         )
+                        with savepoint:
+                            connection.execute(
+                                text(f"SET LOCAL statement_timeout = {timeout_ms}")
+                            )
                     except Exception:
                         logger.debug(
                             "Failed to set PostgreSQL statement_timeout", exc_info=True

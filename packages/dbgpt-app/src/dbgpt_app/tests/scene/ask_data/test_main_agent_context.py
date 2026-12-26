@@ -144,3 +144,78 @@ def test_main_agent_result_truncation_preserves_some_code_combined_rows():
     combined_rows = payload["combined"]["rows"]
     assert 0 < len(combined_rows) < 50
     assert payload["scenes"][0]["rows"] == []
+
+
+def test_main_agent_context_scopes_capability_summary_to_selected_scenes(monkeypatch):
+    monkeypatch.setattr(
+        ask_data_tools,
+        "_capability_items",
+        lambda _principal: [
+            {
+                "scene_id": "contracts",
+                "name": "合同分析",
+                "description": "查询合同金额、数量、状态和签订趋势。",
+            },
+            {
+                "scene_id": "projects",
+                "name": "项目分析",
+                "description": "查询项目阶段、预算和负责人分布。",
+            },
+        ],
+    )
+
+    scoped = ask_data_tools.ask_data_capability_summary(
+        AskDataPrincipal(user_id="user-1", scene_ids=frozenset({"contracts", "projects"})),
+        scoped_scene_ids=["projects", "unauthorized_scene"],
+    )
+
+    assert "项目分析" in scoped
+    assert "合同分析" not in scoped
+    assert "unauthorized_scene" not in scoped
+    assert "手动限定" in scoped
+
+
+def test_validate_requested_scene_ids_enforces_user_permissions(monkeypatch):
+    import pytest
+    from fastapi import HTTPException
+    from dbgpt_app.openapi.api_v1 import agentic_data_api
+    from dbgpt_app.scene.ask_data.api import scenes as ask_data_scenes
+    from dbgpt_app.scene.ask_data.security import AskDataAuthorizer
+
+    class _FakeSnap:
+        def __init__(self, scene_id: str):
+            self.scene_id = scene_id
+
+    monkeypatch.setattr(ask_data_scenes, "_authorizer", AskDataAuthorizer())
+    monkeypatch.setattr(
+        ask_data_scenes,
+        "visible_active_snapshots",
+        lambda principal: [
+            snap
+            for snap in (_FakeSnap("scene_a"), _FakeSnap("scene_b"))
+            if principal.can_access_scene(snap.scene_id)
+        ],
+    )
+
+    normal_user = AskDataPrincipal(
+        user_id="u-normal",
+        roles=frozenset({"normal"}),
+        scene_ids=frozenset({"scene_a"}),
+    )
+    assert (
+        agentic_data_api._validate_requested_scene_ids(["scene_a"], normal_user)
+        == ["scene_a"]
+    )
+
+    with pytest.raises(HTTPException) as forbidden:
+        agentic_data_api._validate_requested_scene_ids(["scene_b"], normal_user)
+    assert forbidden.value.status_code == 403
+    assert forbidden.value.detail["code"] == "SCENE_ACCESS_FORBIDDEN"
+
+    with pytest.raises(HTTPException) as inactive:
+        agentic_data_api._validate_requested_scene_ids(
+            ["scene_inactive"],
+            AskDataPrincipal(user_id="u-admin", roles=frozenset({"admin"})),
+        )
+    assert inactive.value.status_code == 409
+    assert inactive.value.detail["code"] == "SCENE_NOT_ACTIVE"

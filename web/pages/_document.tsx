@@ -1,4 +1,5 @@
 import { STORAGE_INTERFACE_STYLE_KEY } from '@/utils/constants/index';
+import { DEFAULT_INTERFACE_STYLE } from '@/utils/interface-style';
 import { createCache, StyleProvider } from '@ant-design/cssinjs';
 import Document, { DocumentContext, Head, Html, Main, NextScript } from 'next/document';
 import { doExtraStyle } from '../genAntdCss';
@@ -40,7 +41,7 @@ class MyDocument extends Document {
         <Head>
           <script
             dangerouslySetInnerHTML={{
-              __html: `(function(){try{var s=localStorage.getItem('${STORAGE_INTERFACE_STYLE_KEY}');var st=s==='slate'||s==='slate-light'||s==='dashboard'?s:'dashboard';document.documentElement.dataset.interfaceStyle=st;if(st==='slate'){document.documentElement.classList.add('dark');}}catch(e){document.documentElement.dataset.interfaceStyle='dashboard';}})();`,
+              __html: `(function(){try{var s=localStorage.getItem('${STORAGE_INTERFACE_STYLE_KEY}');var st=s==='slate'||s==='slate-light'||s==='dashboard'?s:'${DEFAULT_INTERFACE_STYLE}';document.documentElement.dataset.interfaceStyle=st;if(st==='slate'){document.documentElement.classList.add('dark');}}catch(e){document.documentElement.dataset.interfaceStyle='${DEFAULT_INTERFACE_STYLE}';}})();`,
             }}
           />
           <link rel='icon' href='/favicon.ico' sizes='any' />

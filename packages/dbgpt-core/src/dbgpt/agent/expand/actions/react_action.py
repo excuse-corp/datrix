@@ -84,9 +84,9 @@ class Terminate(Action[None], BaseTool):
     @property
     def args(self):
         return {
-            "output": ToolParameter(
+            "result": ToolParameter(
                 type="string",
-                name="output",
+                name="result",
                 description=(
                     "Final answer to the task, or the reason why you think it "
                     "is impossible to complete the task"
@@ -95,6 +95,8 @@ class Terminate(Action[None], BaseTool):
         }
 
     def execute(self, *args, **kwargs):
+        if "result" in kwargs:
+            return kwargs["result"]
         if "output" in kwargs:
             return kwargs["output"]
         if "final_answer" in kwargs:

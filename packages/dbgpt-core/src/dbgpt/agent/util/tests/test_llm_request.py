@@ -141,3 +141,25 @@ def test_agent_llm_wrapper_forwards_xhigh_with_streaming_enabled():
         "enable_thinking": True,
         "reasoning_effort": "xhigh",
     }
+
+
+def test_proxy_model_request_preserves_none_effort_and_context_extra():
+    request = ModelRequest.build_request(
+        "Qwen3.8-27B-FP8",
+        messages=[ModelMessage(role=ModelMessageRoleType.HUMAN, content="sql")],
+        reasoning_effort="none",
+        context={"extra": {"enable_thinking": False}},
+    )
+    worker_request = _build_model_request(request.to_dict())
+    proxy_request = parse_model_request(
+        worker_request.to_dict(), "Qwen3.8-27B-FP8", stream=False
+    )
+    payload = OpenAILLMClient(
+        openai_client=_FakeClient(), model="Qwen3.8-27B-FP8"
+    )._build_request(proxy_request, stream=False)
+
+    assert proxy_request.context.extra == {"enable_thinking": False}
+    assert payload["extra_body"] == {
+        "enable_thinking": False,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }

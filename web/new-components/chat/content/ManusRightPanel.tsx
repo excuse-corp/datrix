@@ -601,11 +601,34 @@ const OutputRenderer: React.FC<{
         <Table
           size='small'
           pagination={{ pageSize: 10, showSizeChanger: true }}
-          columns={(content?.columns || []).map((col: string | { title: string; dataIndex: string }) =>
-            typeof col === 'string' ? { title: col, dataIndex: col, key: col, ellipsis: true } : col,
-          )}
-          dataSource={content?.rows || []}
-          rowKey={(row, idx) => String(row?.id ?? idx)}
+          columns={(content?.columns || []).map((col: string | Record<string, any>) => {
+            const normalizedCol =
+              typeof col === 'string' ? { title: col, dataIndex: col, key: col, ellipsis: true } : { ...col };
+            if (typeof normalizedCol.render !== 'function') {
+              normalizedCol.render = (val: unknown) => {
+                if (val === null || val === undefined || val === '') {
+                  return <span className='text-gray-400 dark:text-gray-600'>—</span>;
+                }
+                if (typeof val === 'object') {
+                  try {
+                    return JSON.stringify(val);
+                  } catch {
+                    return String(val);
+                  }
+                }
+                return String(val);
+              };
+            }
+            return normalizedCol;
+          })}
+          dataSource={(Array.isArray(content?.rows) ? content.rows : []).map((row: any, idx: number) => ({
+            ...(row && typeof row === 'object' ? row : { value: row }),
+            __tableRowKey:
+              row?.id !== null && row?.id !== undefined && typeof row.id !== 'object'
+                ? `${String(row.id)}-${idx}`
+                : String(idx),
+          }))}
+          rowKey='__tableRowKey'
           scroll={{ x: 'max-content' }}
           className='border border-gray-200 dark:border-gray-700 rounded-lg overflow-hidden'
         />

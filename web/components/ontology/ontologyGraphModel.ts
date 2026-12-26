@@ -210,9 +210,10 @@ export function detectDarkTheme(): boolean {
 }
 
 export function detectOntologyThemeMode(): OntologyThemeMode {
-  if (typeof document === 'undefined') return 'light';
+  if (typeof document === 'undefined') return 'slate-light';
   if (detectDarkTheme()) return 'dark';
-  if (document.documentElement.dataset.interfaceStyle === 'slate-light') return 'slate-light';
+  const interfaceStyle = document.documentElement.dataset.interfaceStyle;
+  if (interfaceStyle === 'slate-light' || !interfaceStyle) return 'slate-light';
   return 'light';
 }
 

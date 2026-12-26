@@ -158,6 +158,10 @@ export interface ManusLeftPanelProps {
     name: string;
     id: string;
   };
+  attachedScenes?: Array<{
+    scene_id: string;
+    name: string;
+  }>;
   attachedDb?: {
     db_name: string;
     db_type: string;
@@ -1081,6 +1085,7 @@ const ManusLeftPanel: React.FC<ManusLeftPanelProps> = ({
   attachedFiles,
   attachedKnowledge,
   attachedSkill,
+  attachedScenes,
   attachedDb,
   attachedConnectors,
   createdSkillName,
@@ -1143,9 +1148,48 @@ const ManusLeftPanel: React.FC<ManusLeftPanelProps> = ({
     };
   }, [terminalRunStatus, t]);
   const finalResponseStep = sections.flatMap(section => section.steps).find(step => step.action === 'final_response');
-  const showAnswerGenerationStatus = Boolean(isWorking && !hasRunningStep && !finalResponseStep);
+  const displaySections = useMemo<ThinkingSection[]>(() => {
+    const needsPendingNode = Boolean(isWorking && !hasRunningStep && !finalResponseStep && !assistantText);
+    if (!needsPendingNode) return sections;
+    const pendingStep: ExecutionStep =
+      sections.length === 0
+        ? {
+            id: '__pending_planning__',
+            type: 'task',
+            badgeLabel: '任务规划',
+            title: '正在分析任务',
+            description: '正在理解问题并规划执行步骤',
+            status: 'running',
+            action: 'react_thinking',
+          }
+        : {
+            id: '__pending_next__',
+            type: 'task',
+            badgeLabel: '任务规划',
+            title: '正在规划下一步',
+            description: '正在结合当前结果推进下一步',
+            status: 'running',
+            action: 'react_thinking',
+          };
+    if (sections.length === 0) {
+      return [
+        {
+          id: 'section-execution',
+          title: t('execution_steps'),
+          isCompleted: false,
+          steps: [pendingStep],
+        },
+      ];
+    }
+    return sections.map((section, idx) =>
+      idx === sections.length - 1
+        ? { ...section, isCompleted: false, steps: [...section.steps, pendingStep] }
+        : section,
+    );
+  }, [sections, isWorking, hasRunningStep, finalResponseStep, assistantText, t]);
   const handleStepClick = useCallback(
     (stepId: string, sectionId: string) => {
+      if (stepId.startsWith('__pending_')) return;
       onStepClick?.(stepId, sectionId);
     },
     [onStepClick],
@@ -1214,6 +1258,19 @@ const ManusLeftPanel: React.FC<ManusLeftPanelProps> = ({
                   </div>
                 </div>
               )}
+              {attachedScenes && attachedScenes.length > 0 && (
+                <div className='flex flex-wrap justify-end gap-1.5'>
+                  {attachedScenes.map(scene => (
+                    <span
+                      key={scene.scene_id}
+                      className='inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border border-emerald-200/80 bg-emerald-50/90 text-emerald-800 dark:border-blue-400/30 dark:bg-blue-500/15 dark:text-blue-200'
+                    >
+                      <DatabaseOutlined className='text-[11px]' />
+                      <span>{scene.name}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
               {attachedDb && (
                 <div className='flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700/60 bg-white dark:bg-[#1a1b1e] shadow-sm'>
                   <div className='w-8 h-8 rounded-lg bg-blue-50 dark:bg-blue-900/30 flex items-center justify-center flex-shrink-0'>
@@ -1268,9 +1325,9 @@ const ManusLeftPanel: React.FC<ManusLeftPanelProps> = ({
           </div>
         )}
 
-        {sections.length > 0 ? (
+        {displaySections.length > 0 ? (
           <div className='slate-assistant-turn pt-1'>
-            {sections.map(section => (
+            {displaySections.map(section => (
               <SectionBlock
                 key={section.id}
                 section={section}
@@ -1285,29 +1342,7 @@ const ManusLeftPanel: React.FC<ManusLeftPanelProps> = ({
               <FinalResponseContent content={assistantText} isStreaming={finalResponseStep?.status === 'running'} />
             )}
           </div>
-        ) : isWorking ? (
-          <div className='px-4 py-6 text-gray-400 space-y-2'>
-            <div className='flex items-center gap-2'>
-              <LoadingOutlined spin className='text-blue-500' />
-              <span className='text-sm text-blue-600 dark:text-blue-400'>{t('generating_answer')}</span>
-            </div>
-            {stepThoughts?.[activeStepId || 'initial'] && (
-              <ThoughtBubble text={stepThoughts[activeStepId || 'initial']} />
-            )}
-          </div>
         ) : null}
-
-        {showAnswerGenerationStatus && sections.length > 0 && (
-          <div className='px-4 py-3 mt-2 rounded-lg bg-blue-50/50 dark:bg-blue-900/20 border border-blue-100 dark:border-blue-800 space-y-2'>
-            <div className='flex items-center gap-2'>
-              <LoadingOutlined spin className='text-blue-500' />
-              <span className='text-sm text-blue-600 dark:text-blue-400'>{t('generating_answer')}</span>
-            </div>
-            {stepThoughts?.[activeStepId || 'initial'] && (
-              <ThoughtBubble text={stepThoughts[activeStepId || 'initial']} />
-            )}
-          </div>
-        )}
 
         {assistantText && !finalResponseStep && (!showStandaloneAnswer || sections.length === 0) && (
           <div className='slate-assistant-turn mt-4 px-1'>

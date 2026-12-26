@@ -306,6 +306,122 @@ def _should_directly_finalize_ask_data(
     )
 
 
+def _last_execution_step(
+    history_steps: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Return the last executed step, ignoring todo bookkeeping updates."""
+    for step in reversed(history_steps or []):
+        if step.get("action") != "todowrite":
+            return step
+    return None
+
+
+def _detect_streamed_react_action(streamed_text: str) -> Optional[str]:
+    """Detect a completed `Action: <tool>` line from streamed visible ReAct text.
+
+    Requires a newline or `Action Input` after the action name so partially
+    streamed tokens (e.g. `Action: code` before `_interpreter`) never misfire.
+    """
+    if not streamed_text:
+        return None
+    cleaned = re.sub(
+        r"```+\s*vis-thinking[\s\S]*?```+",
+        "",
+        streamed_text,
+        flags=re.IGNORECASE,
+    )
+    match = re.search(
+        r"(?:^|\n)\s*Action\s*:\s*([a-zA-Z0-9_.-]+)[ \t]*(?:\r?\n|Action\s+Input\b)",
+        cleaned,
+    )
+    if not match:
+        return None
+    return match.group(1).strip() or None
+
+
+def _live_action_step_spec(action_name: str) -> tuple[str, str, str, bool]:
+    """Map a detected ReAct action to `(title, detail, sse_action, is_transient)`."""
+    normalized = (action_name or "").strip().lower()
+    if normalized == "terminate":
+        return ("正在整理结果", "即将生成最终回复", "react_thinking", True)
+    if normalized == "ask_data_query":
+        return ("正在准备业务查询", "正在构建业务数据查询请求", "react_thinking", True)
+    if normalized == "todowrite":
+        return ("正在更新任务规划", "正在整理执行步骤", "react_thinking", True)
+    return (action_name.strip(), "Thought/Action/Observation", action_name.strip(), False)
+
+
+def _extract_terminate_result(raw_content: str, parser: Any) -> tuple[str, bool]:
+    """Extract the `result` string from a ReAct terminate output.
+
+    Returns `(content, strictly_parsed)`:
+    - `(result, True)` when `Action Input` parses cleanly as JSON with a `result` key.
+    - `(recovered, False)` when a fallback strips a malformed `{"result": "..."}` wrapper
+      (e.g. unescaped quotes inside Markdown) so raw `vis-thinking` / `Action: terminate`
+      syntax never leaks into the finalizer draft.
+    """
+    text = raw_content or ""
+    action_input: Any = None
+    try:
+        steps = parser.parse(text)
+        if steps:
+            action_input = steps[0].action_input
+    except Exception:
+        action_input = None
+
+    if action_input is not None:
+        try:
+            parsed_input = (
+                json.loads(action_input)
+                if isinstance(action_input, str)
+                else action_input
+            )
+            if isinstance(parsed_input, dict) and "result" in parsed_input:
+                return str(parsed_input["result"]), True
+        except Exception:
+            pass
+        if isinstance(action_input, str):
+            stripped = action_input.strip()
+            m = re.match(
+                r'^\{\s*"result"\s*:\s*"([\s\S]*)"\s*\}\s*$',
+                stripped,
+            )
+            if m:
+                recovered = (
+                    m.group(1)
+                    .replace('\\"', '"')
+                    .replace("\\n", "\n")
+                    .replace("\\t", "\t")
+                    .replace("\\\\", "\\")
+                )
+                return recovered, False
+    return text, False
+
+
+def _should_stream_react_result_directly(
+    *,
+    completed: bool,
+    terminated: bool,
+    result_parsed: bool,
+    final_content: str,
+    ask_data_evidence: Optional[List[Dict[str, Any]]],
+) -> bool:
+    """Skip the extra finalization LLM pass when it has nothing to add.
+
+    The finalization pass exists to merge AskData evidence (data caliber,
+    ontology context) into the answer. When this turn made no AskData query and
+    the agent already returned a complete terminate result, re-writing it only
+    repeats the same answer.
+    """
+    return bool(
+        completed
+        and terminated
+        and result_parsed
+        and (final_content or "").strip()
+        and not ask_data_evidence
+    )
+
+
 async def _resolve_llm_model_name(
     llm_client: Any, preferred_model_name: Optional[str]
 ) -> Optional[str]:
@@ -823,6 +939,75 @@ def _parse_connector_ids(ext_info: Optional[Dict[str, Any]]) -> List[str]:
     if isinstance(legacy, str) and legacy:
         return [legacy]
     return []
+
+
+def _parse_scene_ids(ext_info: Optional[Dict[str, Any]]) -> List[str]:
+    """Extract AskData scene IDs pinned by the user from ``ext_info``."""
+    if not ext_info or not isinstance(ext_info, dict):
+        return []
+    raw_ids = ext_info.get("scene_ids")
+    candidates: List[Any] = []
+    if isinstance(raw_ids, list):
+        candidates = raw_ids
+    else:
+        legacy = ext_info.get("scene_id")
+        if isinstance(legacy, str) and legacy.strip():
+            candidates = [legacy]
+    result: List[str] = []
+    for item in candidates:
+        if not isinstance(item, str):
+            continue
+        scene_id = item.strip()
+        if scene_id and scene_id not in result:
+            result.append(scene_id)
+        if len(result) >= 10:
+            break
+    return result
+
+
+def _validate_requested_scene_ids(
+    requested_scene_ids: List[str],
+    principal: Any,
+) -> List[str]:
+    """Ensure every pinned scene_id is authorized for the caller and active."""
+    if not requested_scene_ids:
+        return []
+    from dbgpt_app.scene.ask_data.api import scenes as ask_data_scenes
+
+    authorizer = getattr(ask_data_scenes, "_authorizer", None)
+    if authorizer is not None and principal is not None:
+        unauthorized = [
+            scene_id
+            for scene_id in requested_scene_ids
+            if not principal.can_access_scene(scene_id)
+        ]
+        if unauthorized:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "SCENE_ACCESS_FORBIDDEN",
+                    "message": "您没有访问所选查数场景的权限，请刷新页面后重试。",
+                    "scene_ids": unauthorized,
+                },
+            )
+
+    visible_ids = {
+        snapshot.scene_id
+        for snapshot in ask_data_scenes.visible_active_snapshots(principal)
+    }
+    unavailable = [
+        scene_id for scene_id in requested_scene_ids if scene_id not in visible_ids
+    ]
+    if unavailable:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "SCENE_NOT_ACTIVE",
+                "message": "所选查数场景已停用或不可用，请刷新页面后重试。",
+                "scene_ids": unavailable,
+            },
+        )
+    return requested_scene_ids
 
 
 def _select_connector_tools(
@@ -2006,12 +2191,15 @@ async def _react_agent_stream_impl(
         status: str = "done",
         error_type: Optional[str] = None,
         error_message: Optional[str] = None,
+        duration_ms: Optional[int] = None,
     ):
-        payload = {"type": "step.done", "id": step_id, "status": status}
+        payload: Dict[str, Any] = {"type": "step.done", "id": step_id, "status": status}
         if error_type:
             payload["error_type"] = error_type
         if error_message:
             payload["error_message"] = error_message
+        if duration_ms is not None:
+            payload["duration_ms"] = duration_ms
         return _sse_event(payload)
 
     def step_meta(
@@ -2736,7 +2924,9 @@ print(json.dumps(summary, ensure_ascii=False))
         )
         final_llm_client = llm_client
 
-        async def generate_scene_query_spec(prompt: str) -> str:
+        async def generate_scene_query_spec(
+            prompt: str, *, reasoning_effort: str = "none"
+        ) -> str:
             model_name = await _resolve_llm_model_name(
                 llm_client, dialogue.model_name
             )
@@ -2751,7 +2941,7 @@ print(json.dumps(summary, ensure_ascii=False))
                     )
                 ],
                 temperature=0,
-                reasoning_effort="medium",
+                reasoning_effort=reasoning_effort,
             )
             inference_started = monotonic()
             try:
@@ -2789,7 +2979,9 @@ print(json.dumps(summary, ensure_ascii=False))
                 )
             return response.text
 
-        async def generate_scene_sql(prompt: str) -> str:
+        async def generate_scene_sql(
+            prompt: str, *, reasoning_effort: str = "none"
+        ) -> str:
             model_lookup_started = monotonic()
             try:
                 model_name = await _resolve_llm_model_name(
@@ -2817,7 +3009,7 @@ print(json.dumps(summary, ensure_ascii=False))
                     )
                 ],
                 temperature=0,
-                reasoning_effort="medium",
+                reasoning_effort=reasoning_effort,
             )
             inference_started = monotonic()
             try:
@@ -2902,27 +3094,34 @@ print(json.dumps(summary, ensure_ascii=False))
                 ),
                 roles=frozenset({str(role)}) if role else frozenset(),
             )
+        selected_scene_ids = _parse_scene_ids(dialogue.ext_info)
         ask_data_query_tool, ask_data_capabilities_tool = make_ask_data_tools(
             react_state,
             stream_callback,
             ask_data_principal,
             scene_query_agent,
             max_result_tokens=ask_data_max_result_tokens,
+            scoped_scene_ids=selected_scene_ids or None,
         )
         ask_data_tools = [ask_data_query_tool, ask_data_capabilities_tool]
-        capability_summary = ask_data_capability_summary(ask_data_principal, user_input)
+        capability_summary = ask_data_capability_summary(
+            ask_data_principal,
+            user_input,
+            scoped_scene_ids=selected_scene_ids or None,
+        )
         ask_data_tool_schema_context = _render_direct_tool_schema_prompt(
             "AskData Direct Tool Schema",
             ask_data_tools,
             extra_rules=[
                 '- `ask_data_query` natively routes to multiple scenes and runs their SQL generation and execution in parallel in ONE call: when a user request spans multiple covered scenes or dimensions (e.g., an overview of a school/department, person, or topic across awards, books, papers, projects, institutions, or social services), combine all relevant dimensions into ONE comprehensive natural-language `question` and call `ask_data_query` ONCE—do NOT split each scene into separate `todowrite` items or sequential `ask_data_query` calls. Call `ask_data_query` again only when a follow-up query genuinely depends on inspecting prior results (such as handling `truncated: true` or `blocked_query_too_broad`).',
-                '- For a small lookup or already-aggregated metric fully covered by one query, set `reply_after_query: true` alongside `question`. Omit it when code computation, a report, chart, file, or another query is needed.',
+                '- Set `reply_after_query: true` only when this single query by itself completes the entire user request and no further tool call or skill step is needed; otherwise omit it.',
                 '- Never call `ask_data_query` with `{"query": ...}`; `query` is not a valid parameter name.',
                 "- Do not pass SQL, table names, field names, data-source names, or Snapshot IDs to `ask_data_query`.",
-                '- When `ask_data_query` returns `requires_code_analysis: true` with a materialized CSV (`dataset_file`, preloaded as `ASK_DATA_FILES` / `LATEST_ASK_DATA_FILE`): if `truncated` is false, act as a proactive data assistant—if `ontology_context_for_analysis` provides confirmed metric definitions or calculation hygiene guardrails for the returned columns, follow them strictly; otherwise freely design meaningful business metrics around the user question and actual CSV fields (totals, breakdowns, rankings, anomalies/nulls) and call `code_interpreter` to compute them before calling `terminate`. Never manually sum many rows in thought, and never merely tell the user to download the CSV.',
+                '- When `ask_data_query` returns `requires_code_analysis: true` with a materialized CSV (`dataset_file`, preloaded as `ASK_DATA_FILES` / `LATEST_ASK_DATA_FILE`): if `truncated` is false, act as a proactive data assistant—if `ontology_context_for_analysis` provides confirmed metric definitions or calculation hygiene guardrails for the returned columns, follow them strictly; otherwise freely design meaningful business metrics around the user question and actual CSV fields (totals, breakdowns, rankings, anomalies/nulls) and call `code_interpreter` to compute them before using the numbers in any answer or deliverable. Never manually sum many rows in thought, and never merely tell the user to download the CSV.',
                 '- When a scene is marked `truncated: true`, the materialized CSV is only a partial sample—never compute full-dataset sums, counts, or rankings from it; call `ask_data_query` with an aggregated business question instead.',
                 '- When `ask_data_query` returns `status: "blocked_query_too_broad"` (`QUERY_TOO_BROAD`) or `status: "query_timeout"`, never retry the exact same unbounded detail query: either pivot to an aggregated business question if the user wants overall metrics, or explain the estimated row volume and present the narrowing/aggregation/sample suggestions clearly.',
-                '- After `ask_data_query` returns `query_complete: true` without `requires_code_analysis: true` (or after `code_interpreter` finishes computing metrics), call `terminate` immediately with `Action Input: {"result": "final answer"}`. Never call `ask_data_query` again with the same question.',
+                '- After `ask_data_query` returns `query_complete: true`, never call `ask_data_query` again with the same question. Continue with any remaining steps the user request needs, and finish only when the request is fully satisfied.',
+                '- When `ask_data_query` was called in this turn and you are ready to call `terminate` (unless you are handing off a verified HTML report/dashboard created by `html_interpreter`), put ONLY a brief 1–2 sentence completion handoff (<= 100 chars) in `Action Input.result`—do NOT draft the full report, markdown tables, or “数据口径” inside `terminate.result`, because the dedicated final-answer writer will automatically stream the complete user-facing response using all tool outputs, full Ontology analysis rules, and `data_caliber`.',
                 "- For follow-up questions, check `Available AskData Datasets` in Session Context first: if an existing non-truncated CSV already covers the requested scope and columns, analyze it directly with `code_interpreter` instead of re-querying. Re-query only if scope changes, required columns are missing, prior data was truncated, or the user asks to refresh.",
             ],
         )
@@ -2933,10 +3132,11 @@ print(json.dumps(summary, ensure_ascii=False))
 - When a request involves multiple covered business scenes or dimensions, pass ONE combined self-contained natural-language question to `ask_data_query` so AskData routes and queries all relevant scenes in parallel—never split independent scenes into one-by-one `todowrite` steps or sequential `ask_data_query` calls.
 - `ask_data_query` accepts only a natural-language question. Never pass SQL, table names, fields, views, data-source names, or Snapshot IDs.
 - Before calling `ask_data_query`, rewrite the user's latest request into a self-contained natural-language business question if chat history is needed for pronouns, ellipses, or follow-up references.
-- When AskData returns data JSON, use it as the evidence for your final answer. You may call other built-in tools afterwards when the user asked for formatting or visualization.
-- After a successful AskData query, include a concise “数据口径” section after the result. Use each scene's data_caliber/sql_explanation fields to explain in plain Chinese where the data comes from, what each row represents, how the numbers are calculated, the statistical scope, and any business notes; do not invent missing business definitions.
-- Write for users who do not know databases: do not repeat SQL, table names, field names, aggregation, grain, or other database terms. If an item is missing, say it was not identified.
-- If this one query is a small lookup or aggregated metric that covers the full user request, use `Action Input: {{"question": "<self-contained business question>", "reply_after_query": true}}`. If the returned dataset has many unaggregated rows (`requires_code_analysis: true`), the system automatically saves the full CSV to `ASK_DATA_FILES` / `LATEST_ASK_DATA_FILE` and returns control to you: design relevant business indicators for the user's question and run `code_interpreter` on that CSV to calculate exact numbers (never hand-sum rows and never just tell the user to download the CSV). Print concise summary tables rather than dumping the entire DataFrame.
+- When AskData returns data JSON, you may call `code_interpreter` or other built-in tools/skills afterwards when calculation, formatting, or visualization is needed.
+- Final-answer division of responsibility:
+  - If you called `ask_data_query` in THIS turn (and are NOT handing off an HTML dashboard from `html_interpreter`), once all needed calculations and tool steps are finished, call `terminate` with ONLY a brief 1–2 sentence completion handoff (<= 100 chars) in `Action Input.result`—do NOT write full reports, tables, or “数据口径” in `terminate.result`. A dedicated streaming finalizer with full Ontology analysis rules and `data_caliber` will immediately generate the complete user-facing response from the tool outputs.
+  - If you did NOT call `ask_data_query` in this turn (e.g., follow-up reusing existing CSV datasets via `code_interpreter` only), write the complete user-facing answer in `terminate.result` in plain Chinese (avoiding raw SQL/table/field jargon).
+- If this one query by itself completes the entire user request (no further computation, tool, or skill step is needed), use `Action Input: {{"question": "<self-contained business question>", "reply_after_query": true}}`. If the returned dataset has many unaggregated rows (`requires_code_analysis: true`), the system automatically saves the full CSV to `ASK_DATA_FILES` / `LATEST_ASK_DATA_FILE` and returns control to you: design relevant business indicators for the user's question and run `code_interpreter` on that CSV to calculate exact numbers (never hand-sum rows and never just tell the user to download the CSV). Print concise summary tables rather than dumping the entire DataFrame.
 - If a query result is truncated (`truncated: true`), never calculate full totals or rankings from the truncated CSV—call `ask_data_query` to request database-side aggregated statistics.
 - For follow-up questions, reports, comparisons, or secondary calculations, check `Available AskData Datasets` in Session Context first and reuse existing non-truncated CSV files via `code_interpreter` whenever they already cover the needed scope and columns. Query again only when scope/columns are missing, prior data was truncated, or refresh is requested.
 
@@ -3622,6 +3822,15 @@ Parameters: {{"todos": [{{...}}]}}
     # Keep one canonical output contract at the end of both skill and regular
     # prompts so model-specific reasoning text cannot replace the executable step.
     workflow_prompt += "\n\n" + REACT_OUTPUT_FORMAT_INSTRUCTIONS
+    if ask_data_prompt_context:
+        workflow_prompt += (
+            "\n\nException for AskData turns: If you called `ask_data_query` in this turn "
+            "and are NOT delivering an HTML report via `html_interpreter`, do NOT write full "
+            "tables, multi-section analysis, or “数据口径” inside `terminate`'s "
+            "`Action Input.result`; pass only a 1-sentence handoff note (<= 100 chars) so the "
+            "dedicated final-answer writer can stream the full answer from tool evidence, "
+            "full Ontology analysis rules, and `data_caliber`."
+        )
 
     # Convert workflow_prompt to PromptTemplate so it is used as system prompt
     # Use jinja2 format to avoid issues with JSON braces { } in the prompt
@@ -3693,6 +3902,10 @@ Parameters: {{"todos": [{{...}}]}}
 
     agent_task = asyncio.create_task(run_agent())
     round_step_map: Dict[int, str] = {}
+    round_step_started: Dict[int, float] = {}
+    round_stream_text: Dict[int, str] = {}
+    round_detected_action: Dict[int, str] = {}
+    round_placeholder_only: set[int] = set()
     pending_action_intentions: Dict[int, str] = {}
     pending_action_reasons: Dict[int, str] = {}
     # --- History persistence: collect step data during streaming ---
@@ -3986,6 +4199,12 @@ Parameters: {{"todos": [{{...}}]}}
             yield _sse_event(event)
         elif event_type.startswith("ask_data."):
             if event_type == "ask_data.stage":
+                # Close any transient planning node once real AskData stages begin.
+                for placeholder_round in list(round_placeholder_only):
+                    round_placeholder_only.discard(placeholder_round)
+                    placeholder_id = round_step_map.pop(placeholder_round, None)
+                    if placeholder_id:
+                        yield step_done(placeholder_id)
                 record_ask_data_stage_for_history(event)
                 if event.get("stage") == "query" and event.get("status") == "done":
                     ask_data_finished_at = monotonic()
@@ -4001,11 +4220,13 @@ Parameters: {{"todos": [{{...}}]}}
             llm_reply = event.get("llm_reply") or ""
             action_intention = None
             action_reason = None
+            parsed_action = None
             try:
                 steps = parser.parse(llm_reply)
                 if steps:
                     action_intention = steps[0].action_intention
                     action_reason = steps[0].action_reason
+                    parsed_action = steps[0].action
             except Exception:
                 pass
 
@@ -4015,12 +4236,78 @@ Parameters: {{"todos": [{{...}}]}}
             reason_text = normalize_display_text(action_reason)
             if reason_text:
                 pending_action_reasons[round_num] = reason_text
-            # Don't emit anything yet - wait for 'act' event to create step
+
+            if parsed_action and round_num not in round_detected_action:
+                round_detected_action[round_num] = parsed_action
+                live_title, live_detail, live_action, is_transient = (
+                    _live_action_step_spec(parsed_action)
+                )
+                if round_num in round_step_map:
+                    if not is_transient:
+                        round_placeholder_only.discard(round_num)
+                    yield _sse_event(
+                        {
+                            "type": "step.start",
+                            "step": step,
+                            "id": round_step_map[round_num],
+                            "title": live_title,
+                            "detail": live_detail,
+                            "action": live_action,
+                        }
+                    )
+                else:
+                    live_step_id, live_step_event = build_step(
+                        live_title,
+                        live_detail,
+                        action=live_action,
+                    )
+                    round_step_map[round_num] = live_step_id
+                    round_step_started[round_num] = monotonic()
+                    if is_transient:
+                        round_placeholder_only.add(round_num)
+                    yield live_step_event
 
         elif event_type == "thinking_chunk":
-            # ReAct planning and tool-selection reasoning is intentionally not
-            # exposed. Only the dedicated final-answer request emits thought
-            # chunks to the existing thought bubble.
+            # Keep ReAct internal reasoning private, but surface a live running
+            # timeline node and upgrade it in-place as soon as `Action: <tool>`
+            # is streamed (e.g. `code_interpreter` -> "指标计算中").
+            round_num = int(event.get("round") or (len(round_step_map) + 1))
+            if round_num not in round_step_map:
+                placeholder_id, placeholder_event = build_step(
+                    "正在规划下一步",
+                    "正在分析任务并决定下一步操作",
+                    action="react_thinking",
+                )
+                round_step_map[round_num] = placeholder_id
+                round_step_started[round_num] = monotonic()
+                round_placeholder_only.add(round_num)
+                yield placeholder_event
+            delta_text = event.get("delta_text") or ""
+            if delta_text:
+                round_stream_text[round_num] = (
+                    round_stream_text.get(round_num, "") + delta_text
+                )
+                if round_num not in round_detected_action:
+                    detected_action = _detect_streamed_react_action(
+                        round_stream_text[round_num]
+                    )
+                    if detected_action:
+                        round_detected_action[round_num] = detected_action
+                        live_title, live_detail, live_action, is_transient = (
+                            _live_action_step_spec(detected_action)
+                        )
+                        if not is_transient:
+                            round_placeholder_only.discard(round_num)
+                        yield _sse_event(
+                            {
+                                "type": "step.start",
+                                "step": step,
+                                "id": round_step_map[round_num],
+                                "title": live_title,
+                                "detail": live_detail,
+                                "action": live_action,
+                            }
+                        )
             continue
 
         elif event_type == "act":
@@ -4059,6 +4346,13 @@ Parameters: {{"todos": [{{...}}]}}
             if is_terminate and action != "ask_data_query":
                 pending_action_intentions.pop(round_num, None)
                 pending_action_reasons.pop(round_num, None)
+                round_placeholder_only.discard(round_num)
+                round_step_started.pop(round_num, None)
+                round_stream_text.pop(round_num, None)
+                round_detected_action.pop(round_num, None)
+                term_placeholder_id = round_step_map.pop(round_num, None)
+                if term_placeholder_id:
+                    yield step_done(term_placeholder_id)
                 continue
 
             # ── TodoWrite: emit plan.update SSE and show step card ──
@@ -4099,8 +4393,12 @@ Parameters: {{"todos": [{{...}}]}}
                         current_history_step["status"] = "done"
                         history_steps.append(current_history_step)
                         current_history_step = None
+                    round_placeholder_only.discard(round_num)
+                    round_step_started.pop(round_num, None)
+                    round_stream_text.pop(round_num, None)
+                    round_detected_action.pop(round_num, None)
                     if round_num in round_step_map:
-                        yield step_done(round_step_map[round_num])
+                        yield step_done(round_step_map.pop(round_num))
                     persist_task_checkpoint("in_progress")
                     continue
                 yield _sse_event(
@@ -4139,6 +4437,10 @@ Parameters: {{"todos": [{{...}}]}}
                 # NOTE: Do NOT set phase — let it fall into the default
                 # "Execution Steps" group so todowrite cards appear inline
                 # alongside other action steps in chronological order.
+                round_placeholder_only.discard(round_num)
+                round_step_started.pop(round_num, None)
+                round_stream_text.pop(round_num, None)
+                round_detected_action.pop(round_num, None)
                 if round_num in round_step_map:
                     todo_step_id = round_step_map[round_num]
                     yield _sse_event(
@@ -4148,6 +4450,7 @@ Parameters: {{"todos": [{{...}}]}}
                             "id": todo_step_id,
                             "title": _todo_step_title,
                             "detail": "todowrite",
+                            "action": "todowrite",
                             "todo_meta": todo_meta,
                         }
                     )
@@ -4206,10 +4509,15 @@ Parameters: {{"todos": [{{...}}]}}
             )
             display_thought = None
 
+            round_placeholder_only.discard(round_num)
+            round_started_at = round_step_started.pop(round_num, None)
+            round_stream_text.pop(round_num, None)
+            round_detected_action.pop(round_num, None)
+
             # Use the actual action name as the step title (Manus-style UI)
             action_title = action or f"ReAct Round {round_num}"
             if round_num in round_step_map:
-                # Step already exists (from thinking) - update title with same id
+                # Step already exists (from thinking) - update title & action with same id
                 react_step_id = round_step_map[round_num]
                 updated_event = _sse_event(
                     {
@@ -4218,6 +4526,7 @@ Parameters: {{"todos": [{{...}}]}}
                         "id": react_step_id,
                         "title": action_title,
                         "detail": "Thought/Action/Observation",
+                        **({"action": action} if action else {}),
                     }
                 )
                 yield updated_event
@@ -4225,6 +4534,7 @@ Parameters: {{"todos": [{{...}}]}}
                 react_step_id, react_step_event = build_step(
                     action_title,
                     "Thought/Action/Observation",
+                    action=action,
                 )
                 round_step_map[round_num] = react_step_id
                 yield react_step_event
@@ -4287,8 +4597,17 @@ Parameters: {{"todos": [{{...}}]}}
                 if ask_data_call_id and not ask_data_reused
                 else None
             )
-            if ask_data_duration_ms is not None and current_history_step is not None:
-                current_history_step["duration_ms"] = ask_data_duration_ms
+            step_duration_ms = (
+                ask_data_duration_ms
+                if ask_data_duration_ms is not None
+                else (
+                    max(0, int((monotonic() - round_started_at) * 1000))
+                    if round_started_at is not None
+                    else None
+                )
+            )
+            if step_duration_ms is not None and current_history_step is not None:
+                current_history_step["duration_ms"] = step_duration_ms
 
             # Emit thinking metadata
             if action or action_input:
@@ -4305,7 +4624,7 @@ Parameters: {{"todos": [{{...}}]}}
                     action_reason=action_reason,
                     ask_data_call_id=ask_data_call_id,
                     ask_data_reused=ask_data_reused,
-                    duration_ms=ask_data_duration_ms,
+                    duration_ms=step_duration_ms,
                 )
 
             # Emit observation (action execution result)
@@ -4348,7 +4667,7 @@ Parameters: {{"todos": [{{...}}]}}
             status = "done" if action_output.get("is_exe_success", True) else "failed"
             error_type = action_output.get("error_type")
             error_message = action_output.get("error_message")
-            yield step_done(react_step_id, status, error_type, error_message)
+            yield step_done(react_step_id, status, error_type, error_message, duration_ms=step_duration_ms)
             if (
                 status == "done"
                 and action
@@ -4537,28 +4856,17 @@ Parameters: {{"todos": [{{...}}]}}
         and reply.action_report.action == "ask_data_query"
     )
     ask_data_evidence = list(react_state.get("ask_data_evidence", {}).values())
+    terminate_result_parsed = False
     if direct_ask_data_reply:
         final_content = ""
     elif reply.action_report and reply.action_report.terminate:
         raw_content = reply.action_report.content or ""
         # The terminate ActionOutput.content is the full raw LLM text, e.g.:
         # "Thought: ...\nAction: terminate\nAction Input: {"result": "..."}"
-        # We need to extract the "result" value from Action Input.
-        final_content = raw_content
-        try:
-            steps = parser.parse(raw_content)
-            if steps:
-                action_input = steps[0].action_input
-                if action_input:
-                    # action_input could be a string like '{"result": "..."}'
-                    if isinstance(action_input, str):
-                        parsed_input = json.loads(action_input)
-                    else:
-                        parsed_input = action_input
-                    if isinstance(parsed_input, dict) and "result" in parsed_input:
-                        final_content = parsed_input["result"]
-        except Exception:
-            pass
+        # Extract the "result" value cleanly (including fallback when Markdown quotes break JSON).
+        final_content, terminate_result_parsed = _extract_terminate_result(
+            raw_content, parser
+        )
     elif reply.action_report:
         # Loop ended without terminate (max retries or timeout).
         # reply.content is raw LLM output containing ReAct prefixes.
@@ -4667,25 +4975,59 @@ Parameters: {{"todos": [{{...}}]}}
         except Exception:
             logger.warning("Failed to reconcile task plan from execution evidence", exc_info=True)
 
+    last_execution_step = _last_execution_step(history_steps)
+    for placeholder_round in list(round_placeholder_only):
+        round_placeholder_only.discard(placeholder_round)
+        placeholder_id = round_step_map.pop(placeholder_round, None)
+        if placeholder_id:
+            yield step_done(placeholder_id)
+
     if (
         outcome["status"] == REACT_STATUS_COMPLETED
         and react_state.get("brief_dashboard_delivery")
         and final_content.strip()
-        and history_steps
-        and history_steps[-1].get("action") == "html_interpreter"
-        and history_steps[-1].get("status") == "done"
+        and last_execution_step is not None
+        and last_execution_step.get("action") == "html_interpreter"
+        and last_execution_step.get("status") == "done"
     ):
         # The verified HTML is the deliverable. Stream the agent's handoff as written.
+        yield _sse_event({"type": "final.chunk", "content": final_content})
+    elif _should_stream_react_result_directly(
+        completed=outcome.get("status") == REACT_STATUS_COMPLETED,
+        terminated=bool(reply.action_report and reply.action_report.terminate),
+        result_parsed=terminate_result_parsed,
+        final_content=final_content,
+        ask_data_evidence=ask_data_evidence,
+    ):
+        # No AskData evidence to merge this turn: the terminate result is final.
+        logger.info(
+            "ReAct final answer streamed directly without finalization pass run_id=%s chars=%d",
+            run_id,
+            len(final_content),
+        )
         yield _sse_event({"type": "final.chunk", "content": final_content})
     elif (
         outcome.get("status") == REACT_STATUS_COMPLETED
         and reply.action_report
         and reply.action_report.terminate
     ):
-        answer_draft = None if direct_ask_data_reply else final_content
+        has_raw_react_wrapper = (
+            not terminate_result_parsed
+            and bool(re.search(r"(?:^|\n)\s*Action\s*:\s*terminate\b", final_content or ""))
+        )
+        answer_draft = (
+            None
+            if (direct_ask_data_reply or (ask_data_evidence and has_raw_react_wrapper))
+            else final_content
+        )
+        for placeholder_round in list(round_placeholder_only):
+            round_placeholder_only.discard(placeholder_round)
+            placeholder_id = round_step_map.pop(placeholder_round, None)
+            if placeholder_id:
+                yield step_done(placeholder_id)
         final_step_id, final_step_event = build_step(
             "最终回复",
-            "Final response",
+            "正在结合数据与口径整理回答",
             phase="生成最终回复",
             action="final_response",
         )
@@ -4742,12 +5084,12 @@ Parameters: {{"todos": [{{...}}]}}
             final_answer = ""
             last_finish_reason = None
             last_usage = None
-            used_effort = "xhigh"
-            for attempt_effort in ("xhigh", "medium"):
+            used_effort = "medium"
+            for attempt_effort in ("medium", "low"):
                 used_effort = attempt_effort
-                if attempt_effort != "xhigh":
+                if attempt_effort != "medium":
                     logger.warning(
-                        "ReAct final answer returned no text at reasoning_effort=xhigh "
+                        "ReAct final answer returned no text at reasoning_effort=medium "
                         "finish_reason=%s usage=%s; retrying with reasoning_effort=%s model=%s run_id=%s",
                         last_finish_reason,
                         last_usage,
@@ -4855,16 +5197,18 @@ Parameters: {{"todos": [{{...}}]}}
                 else answer_draft
             )
 
-        yield step_done(final_step_id, final_step_status)
+        final_duration_ms = max(0, int((monotonic() - final_step_started) * 1000))
+        yield step_done(final_step_id, final_step_status, duration_ms=final_duration_ms)
         history_steps.append(
             {
                 "id": final_step_id,
                 "title": "最终回复",
-                "detail": "Final response",
+                "detail": "已生成最终回答" if final_step_status == "done" else "最终回复失败",
                 "kind": "final_response",
                 "thought": "".join(final_thought_parts) or None,
                 "action": "final_response",
                 "action_input": None,
+                "duration_ms": final_duration_ms,
                 "outputs": [
                     {"output_type": "text", "content": final_content}
                 ],
@@ -5302,8 +5646,26 @@ async def chat_react_agent(
     conv_uid = str(dialogue.conv_uid or uuid.uuid4().hex)
     dialogue.conv_uid = conv_uid
     ext_info = dialogue.ext_info if isinstance(dialogue.ext_info, dict) else {}
+    requested_scene_ids = _parse_scene_ids(ext_info)
+    if requested_scene_ids:
+        from dbgpt_app.scene.ask_data.security import AskDataPrincipal
+
+        effective_principal = ask_data_principal
+        if effective_principal is None:
+            role = getattr(user_token, "role", None)
+            effective_principal = AskDataPrincipal(
+                user_id=user_id,
+                roles=frozenset({str(role)}) if role else frozenset(),
+            )
+        requested_scene_ids = _validate_requested_scene_ids(
+            requested_scene_ids, effective_principal
+        )
     run_id = str(ext_info.get("client_run_id") or ext_info.get("run_id") or uuid.uuid4().hex)
-    dialogue.ext_info = {**ext_info, "client_run_id": run_id}
+    dialogue.ext_info = {
+        **ext_info,
+        "client_run_id": run_id,
+        **({"scene_ids": requested_scene_ids} if requested_scene_ids else {}),
+    }
     conflict_run_id = _claim_react_run(run_id, user_id, conv_uid)
     if conflict_run_id:
         raise HTTPException(

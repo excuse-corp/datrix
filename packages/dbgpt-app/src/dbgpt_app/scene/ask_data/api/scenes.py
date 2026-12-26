@@ -7,7 +7,7 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from threading import RLock
-from typing import Any, Callable, Literal
+from typing import TYPE_CHECKING, Any, Callable, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
@@ -20,6 +20,7 @@ from ..models.repositories import InMemorySceneRepository, SceneRepositoryError
 from ..scene.publish_service import ScenePublishError, ScenePublishService
 from ..scene.service import SceneLifecycleService
 from ..schemas.schema import ViewSchema
+from ..schemas.snapshot import Snapshot
 from ..security import (
     AskDataAuthorizationError,
     AskDataAuthorizer,
@@ -27,6 +28,10 @@ from ..security import (
     principal_from_user,
 )
 from ..snapshot.service import InMemorySnapshotService
+
+if TYPE_CHECKING:
+    from ..agents.scene_query_agent import SceneQueryAgent
+    from ..schemas.plan import MainAgentPlan
 
 router = APIRouter(prefix="/api/v1/ask-data", tags=["AskData"])
 _repository = InMemorySceneRepository()
@@ -369,7 +374,9 @@ def _default_scene_query_agent(model_name: str | None = None):
         auto_convert_message=True,
     )
 
-    async def generate(prompt: str) -> str:
+    async def generate(
+        prompt: str, *, reasoning_effort: str = "none"
+    ) -> str:
         models = await llm_client.models()
         selected_model = model_name or (models[0].model if models else None)
         if not selected_model:
@@ -383,13 +390,16 @@ def _default_scene_query_agent(model_name: str | None = None):
                 )
             ],
             temperature=0,
+            reasoning_effort=reasoning_effort,
         )
         response = await llm_client.generate(request)
         if not response.success or not response.has_text:
             raise RuntimeError("SceneQueryAgent model generation failed")
         return response.text
 
-    async def generate_sql(prompt: str) -> str:
+    async def generate_sql(
+        prompt: str, *, reasoning_effort: str = "none"
+    ) -> str:
         models = await llm_client.models()
         selected_model = model_name or (models[0].model if models else None)
         if not selected_model:
@@ -403,7 +413,7 @@ def _default_scene_query_agent(model_name: str | None = None):
                 )
             ],
             temperature=0,
-            reasoning_effort="medium",
+            reasoning_effort=reasoning_effort,
         )
         response = await llm_client.generate(request)
         if not response.success or not response.has_text:
@@ -413,19 +423,23 @@ def _default_scene_query_agent(model_name: str | None = None):
     return SceneQueryAgent(generate, generate_sql=generate_sql)
 
 
+def visible_active_snapshots(principal: AskDataPrincipal) -> list[Snapshot]:
+    return [
+        snapshot
+        for snapshot in _snapshot_service.active_snapshots()
+        if _authorizer is None or principal.can_access_scene(snapshot.scene_id)
+    ]
+
+
 async def _build_sql_agent_plan(
     *,
     question: str,
     principal: AskDataPrincipal,
     max_agents: int,
     scene_id: str | None = None,
-) -> tuple[Any, dict[str, str]]:
-    """Route to scenes and generate one scoped SQL statement per selected scene."""
-    from dbgpt_app.openapi.api_v1.tools.ask_data import (
-        _build_scene_sqls,
-        _route_ask_data_plan,
-    )
-
+) -> tuple[MainAgentPlan, SceneQueryAgent]:
+    """Select a plan. The run service checks idempotency before SQL generation."""
+    from ..planning.sql import route_sql_plan
     from ..schemas.plan import CombinePlan, MainAgentPlan, PlanTask
 
     scene_query_agent = _default_scene_query_agent()
@@ -443,24 +457,13 @@ async def _build_sql_agent_plan(
             ],
         )
     else:
-        plan = await _route_ask_data_plan(
+        plan = await route_sql_plan(
             question,
-            principal=principal,
+            snapshots=visible_active_snapshots(principal),
             scene_query_agent=scene_query_agent,
             max_scenes=max_agents,
         )
-    _require_plan_scene_access(principal, plan)
-
-    async def noop_stream(_event_type: str, _payload: dict[str, Any]) -> None:
-        return None
-
-    sql_by_task = await _build_scene_sqls(
-        plan,
-        scene_query_agent,
-        stream_callback=noop_stream,
-        max_parallel_scene_agents=max_agents,
-    )
-    return plan, sql_by_task
+    return plan, scene_query_agent
 
 
 def _request_id() -> str:
@@ -804,11 +807,7 @@ def create_scene(
 @router.get("/capabilities")
 def list_capabilities(principal: AskDataPrincipal = Depends(get_principal)):
     items = []
-    for snapshot in _snapshot_service.active_snapshots():
-        if _authorizer is not None and not principal.can_access_scene(
-            snapshot.scene_id
-        ):
-            continue
+    for snapshot in visible_active_snapshots(principal):
         projection = snapshot.routing_projection
         items.append(
             {
@@ -836,12 +835,12 @@ async def execute_query(
 ):
     from ..schemas.plan import MainAgentPlan
 
-    sql_by_task = None
+    sql_agent = None
     try:
         if request.plan is not None:
             plan = MainAgentPlan.model_validate(request.plan)
         else:
-            plan, sql_by_task = await _build_sql_agent_plan(
+            plan, sql_agent = await _build_sql_agent_plan(
                 question=request.question,
                 principal=principal,
                 max_agents=request.max_agents,
@@ -873,7 +872,7 @@ async def execute_query(
             engine_resolver=_default_engine_resolver,
             max_agents=request.max_agents,
             entry_type="main_agent",
-            sql_by_task=sql_by_task,
+            sql_agent=sql_agent,
             authorized_scene_ids=sorted(principal.scene_ids),
             is_platform_admin=principal.is_platform_admin,
             authz_version=principal.authz_version,
@@ -910,12 +909,12 @@ async def execute_scene_query(
     _require_scene_access(principal, scene_id)
     from ..schemas.plan import MainAgentPlan
 
-    sql_by_task = None
+    sql_agent = None
     try:
         if request.plan is not None:
             plan = MainAgentPlan.model_validate(request.plan)
         else:
-            plan, sql_by_task = await _build_sql_agent_plan(
+            plan, sql_agent = await _build_sql_agent_plan(
                 question=request.question,
                 principal=principal,
                 max_agents=1,
@@ -956,7 +955,7 @@ async def execute_scene_query(
             engine_resolver=_default_engine_resolver,
             max_agents=request.max_agents,
             entry_type="scene_api",
-            sql_by_task=sql_by_task,
+            sql_agent=sql_agent,
             authorized_scene_ids=sorted(principal.scene_ids),
             is_platform_admin=principal.is_platform_admin,
             authz_version=principal.authz_version,
@@ -1186,12 +1185,12 @@ async def reply_query(
     from ..schemas.plan import MainAgentPlan
 
     reply_question = f"{existing.question}\n补充信息：{request.answer or request.question}"
-    sql_by_task = None
+    sql_agent = None
     try:
         if request.plan is not None:
             plan = MainAgentPlan.model_validate(request.plan)
         else:
-            plan, sql_by_task = await _build_sql_agent_plan(
+            plan, sql_agent = await _build_sql_agent_plan(
                 question=reply_question,
                 principal=principal,
                 max_agents=10,
@@ -1211,7 +1210,7 @@ async def reply_query(
             engine_resolver=_default_engine_resolver,
             query_id=query_id,
             max_agents=10,
-            sql_by_task=sql_by_task,
+            sql_agent=sql_agent,
             authorized_scene_ids=sorted(principal.scene_ids),
             is_platform_admin=principal.is_platform_admin,
             authz_version=principal.authz_version,

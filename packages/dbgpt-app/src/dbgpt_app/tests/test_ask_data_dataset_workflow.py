@@ -163,6 +163,7 @@ def test_materialize_csv_and_code_interpreter_preloaded_vars(tmp_path, monkeypat
     assert obs_view["scenes"][0]["rows_omitted"] == 25 - SAMPLE_ROWS_FOR_AGENT
     assert obs_view["scenes"][0]["sample_only"] is True
     assert "code_interpreter" in obs_view["next_action"]
+    assert "terminate" not in obs_view["next_action"]
     # Original evidence keeps all 25 rows
     assert len(evidence["scenes"][0]["rows"]) == 25
 
@@ -234,7 +235,7 @@ def test_deterministic_fallback_summary_exact_and_skips_truncated():
     assert compute_deterministic_ask_data_summary([truncated]) == []
 
 
-def test_finalization_keeps_xhigh_samples_large_rows_and_keeps_code_evidence():
+def test_finalization_uses_medium_samples_large_rows_and_keeps_code_evidence():
     evidence = _make_evidence(row_count=57, truncated=False)
     fallback_stats = compute_deterministic_ask_data_summary([evidence])
     request = build_react_final_answer_request(
@@ -261,7 +262,7 @@ def test_finalization_keeps_xhigh_samples_large_rows_and_keeps_code_evidence():
         fallback_computed_stats=fallback_stats,
     )
 
-    assert request.reasoning_effort == "xhigh"
+    assert request.reasoning_effort == "medium"
     assert request.max_new_tokens == 20000
     payload = json.loads(request.messages[-1].content)
     scene = payload["ask_data_results"][0]["scenes"][0]
@@ -286,9 +287,9 @@ def test_finalization_keeps_xhigh_samples_large_rows_and_keeps_code_evidence():
         answer_draft=None,
         history_steps=[],
         ask_data_evidence=[evidence],
-        reasoning_effort="medium",
+        reasoning_effort="low",
     )
-    assert retry_req.reasoning_effort == "medium"
+    assert retry_req.reasoning_effort == "low"
 
 
 def test_csv_preview_endpoint_paginates_and_enforces_sandbox(tmp_path, monkeypatch):
@@ -579,15 +580,11 @@ async def test_ask_data_tool_formats_query_too_broad_guidance(monkeypatch):
     async def fake_route(*_a, **_kw):
         return plan
 
-    async def fake_build_sqls(*_a, **_kw):
-        return {}
-
     class FakeRunService:
         async def execute(self, **_kw):
             return object(), object()
 
-    monkeypatch.setattr(ask_data_tools, "_route_ask_data_plan", fake_route)
-    monkeypatch.setattr(ask_data_tools, "_build_scene_sqls", fake_build_sqls)
+    monkeypatch.setattr(ask_data_tools, "route_sql_plan", fake_route)
     monkeypatch.setattr(scenes, "_require_plan_scene_access", lambda *_a: None)
     monkeypatch.setattr(scenes, "get_run_service", lambda: FakeRunService())
     monkeypatch.setattr(

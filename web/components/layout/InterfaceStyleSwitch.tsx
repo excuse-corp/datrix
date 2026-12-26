@@ -9,7 +9,13 @@ import {
 import { Dropdown, Tooltip, type MenuProps } from 'antd';
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 
-import { INTERFACE_STYLES, applyInterfaceStyle, getInterfaceStyle, type InterfaceStyle } from '@/utils/interface-style';
+import {
+  DEFAULT_INTERFACE_STYLE,
+  INTERFACE_STYLES,
+  applyInterfaceStyle,
+  getInterfaceStyle,
+  type InterfaceStyle,
+} from '@/utils/interface-style';
 
 type SkinMeta = {
   label: string;
@@ -65,7 +71,7 @@ const SKIN_META: Record<InterfaceStyle, SkinMeta> = {
 };
 
 const InterfaceStyleSwitch = ({ compact = false }: { compact?: boolean }) => {
-  const [style, setStyle] = useState<InterfaceStyle>('dashboard');
+  const [style, setStyle] = useState<InterfaceStyle>(DEFAULT_INTERFACE_STYLE);
 
   useEffect(() => {
     const syncStyle = () => setStyle(getInterfaceStyle());
@@ -116,7 +122,7 @@ const InterfaceStyleSwitch = ({ compact = false }: { compact?: boolean }) => {
     [handleSelect, style],
   );
 
-  const currentMeta = SKIN_META[style] || SKIN_META.dashboard;
+  const currentMeta = SKIN_META[style] || SKIN_META[DEFAULT_INTERFACE_STYLE];
   const tooltipTitle = `界面皮肤：${currentMeta.label}（点击切换）`;
 
   return (

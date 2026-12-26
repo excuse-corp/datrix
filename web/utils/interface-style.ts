@@ -2,7 +2,9 @@ import { STORAGE_INTERFACE_STYLE_KEY } from '@/utils/constants/index';
 
 export type InterfaceStyle = 'default' | 'industrial' | 'terminal' | 'dashboard' | 'slate' | 'slate-light';
 
-export const INTERFACE_STYLES: InterfaceStyle[] = ['dashboard', 'slate', 'slate-light'];
+export const DEFAULT_INTERFACE_STYLE: InterfaceStyle = 'slate-light';
+
+export const INTERFACE_STYLES: InterfaceStyle[] = ['slate-light', 'slate', 'dashboard'];
 
 export function isSlateStyle(style: InterfaceStyle): boolean {
   return style === 'slate';
@@ -21,9 +23,9 @@ export function isDashboardStyle(style: InterfaceStyle): boolean {
 }
 
 export function getInterfaceStyle(): InterfaceStyle {
-  if (typeof window === 'undefined') return 'dashboard';
+  if (typeof window === 'undefined') return DEFAULT_INTERFACE_STYLE;
   const stored = window.localStorage.getItem(STORAGE_INTERFACE_STYLE_KEY);
-  return INTERFACE_STYLES.includes(stored as InterfaceStyle) ? (stored as InterfaceStyle) : 'dashboard';
+  return INTERFACE_STYLES.includes(stored as InterfaceStyle) ? (stored as InterfaceStyle) : DEFAULT_INTERFACE_STYLE;
 }
 
 export function applyInterfaceStyle(style: InterfaceStyle) {

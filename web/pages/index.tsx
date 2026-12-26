@@ -1,5 +1,12 @@
 import { ChatContext } from '@/app/chat-context';
 import { useReactRunManager } from '@/app/react-run-manager';
+import {
+  HomeScenePillBar,
+  MAX_SELECTED_ASK_DATA_SCENES,
+  SceneCatalogDrawer,
+  ScenePickerToolbarButton,
+  SelectedSceneTags,
+} from '@/components/ask-data/HomeScenePicker';
 import ModelSelector from '@/components/chat/header/model-selector';
 import { useInterfaceStyle } from '@/hooks/use-interface-style';
 import { ColumnAnalysis, PreprocessingResult, analyzeDataset } from '@/new-components/analysis';
@@ -22,7 +29,13 @@ import ConfirmDialog from '@/new-components/connector/ConfirmDialog';
 import { AttachedConnector, ConnectorInstance } from '@/new-components/connector/types';
 import { useConfirmPolling } from '@/new-components/connector/useConfirmPolling';
 import FromTaskBanner from '@/new-components/scheduled-task/FromTaskBanner';
-import { listScenes, type AskDataQueryResponse, type SceneSummary } from '@/utils/ask-data';
+import {
+  listCapabilities,
+  listScenes,
+  type AskDataQueryResponse,
+  type Capability,
+  type SceneSummary,
+} from '@/utils/ask-data';
 import axios from '@/utils/ctx-axios';
 import { isSlateLightStyle, isSlateStyle, isWorkbenchStyle } from '@/utils/interface-style';
 import {
@@ -105,6 +118,21 @@ type AskDataSceneNameLookup = Record<string, string>;
 const INTERNAL_SCENE_ID_REGEX = /scene_[a-zA-Z0-9_-]+/;
 
 const textValue = (value: unknown): string => (typeof value === 'string' && value.trim() ? value.trim() : '');
+
+const extractErrorText = (value: unknown): string => {
+  if (typeof value === 'string') return value.trim();
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const msg = textValue(record.message) || textValue(record.detail) || textValue(record.error);
+    if (msg) return msg;
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return String(value);
+    }
+  }
+  return '';
+};
 
 const getAskDataSceneId = (scene?: any): string => {
   const sceneId = textValue(scene?.scene_id);
@@ -255,9 +283,9 @@ const formatAskDataStageOutput = (
       lines.push(`- 返回字段：${scene.columns.map((col: any) => `\`${col?.name || col?.key || col}\``).join('、')}`);
     }
     if (Array.isArray(scene.warnings) && scene.warnings.length) {
-      lines.push(`- 警告：${scene.warnings.map((item: any) => String(item)).join('；')}`);
+      lines.push(`- 警告：${scene.warnings.map((item: any) => extractErrorText(item) || String(item)).join('；')}`);
     }
-    const errorText = scene.error || scene.message || scene.error_message;
+    const errorText = extractErrorText(scene.error) || textValue(scene.message) || textValue(scene.error_message);
     if (errorText) lines.push(`- 错误：${errorText}`);
   }
 
@@ -269,7 +297,7 @@ const formatAskDataStageOutput = (
     if (resultPayload.result_count !== undefined) lines.push(`- 成功任务数：${resultPayload.result_count}`);
     if (resultPayload.error_count !== undefined) lines.push(`- 失败任务数：${resultPayload.error_count}`);
   }
-  const stageError = stage.error?.message || stage.error;
+  const stageError = extractErrorText(stage.error);
   if (stageError) lines.push(`- 错误：${stageError}`);
   return lines.join('\n');
 };
@@ -328,10 +356,30 @@ const buildAskDataResultOutputs = (
     tables.push({ title, columns, rows, truncated });
   };
 
-  if (combined && Array.isArray(combined.rows) && combined.rows.length) {
+  const isSeparateCombined =
+    String(combined?.mode || '').toLowerCase() === 'separate' ||
+    String(combined?.status || '').toLowerCase() === 'separate' ||
+    (Array.isArray(combined?.rows) &&
+      combined.rows.length > 0 &&
+      (!Array.isArray(combined?.columns) || combined.columns.length === 0) &&
+      combined.rows.every(
+        (row: any) => row && typeof row === 'object' && Array.isArray(row.rows) && 'scene_id' in row,
+      ));
+
+  if (combined && !isSeparateCombined && Array.isArray(combined.rows) && combined.rows.length) {
     addTable('查询结果', Array.isArray(combined.columns) ? combined.columns : [], combined.rows);
-  } else {
+  } else if (sceneResults.length) {
     sceneResults.forEach((scene: any) => {
+      const sceneName = getAskDataSceneName(scene, sceneNameById);
+      addTable(
+        sceneName ? `查询结果：${sceneName}` : '查询结果',
+        Array.isArray(scene?.columns) ? scene.columns : [],
+        scene?.rows,
+        scene?.truncated,
+      );
+    });
+  } else if (isSeparateCombined && Array.isArray(combined?.rows)) {
+    combined.rows.forEach((scene: any) => {
       const sceneName = getAskDataSceneName(scene, sceneNameById);
       addTable(
         sceneName ? `查询结果：${sceneName}` : '查询结果',
@@ -481,7 +529,9 @@ const buildAskDataFallbackSteps = (resultPayload: any, sceneNameById: AskDataSce
         {
           id: getAskDataStageId(callId, `sql-gen-${sceneId}`),
           title: `${failed ? 'SQL 生成失败' : 'SQL 生成成功'}：${sceneName}`,
-          detail: failed ? scene?.error || scene?.message || '查询失败' : '已通过绑定表/视图校验',
+          detail: failed
+            ? extractErrorText(scene?.error) || textValue(scene?.message) || '查询失败'
+            : '已通过绑定表/视图校验',
           action: 'ask_data_stage',
           status: failed ? 'failed' : 'done',
           askDataCallId: callId,
@@ -490,7 +540,9 @@ const buildAskDataFallbackSteps = (resultPayload: any, sceneNameById: AskDataSce
             {
               stage: `sql-gen-${sceneId}`,
               title: `${failed ? 'SQL 生成失败' : 'SQL 生成成功'}：${sceneName}`,
-              detail: failed ? scene?.error || scene?.message || '查询失败' : '已通过绑定表/视图校验',
+              detail: failed
+                ? extractErrorText(scene?.error) || textValue(scene?.message) || '查询失败'
+                : '已通过绑定表/视图校验',
               status: failed ? 'failed' : 'done',
               scene,
               resultPayload,
@@ -524,7 +576,9 @@ const buildAskDataFallbackSteps = (resultPayload: any, sceneNameById: AskDataSce
       const sceneName = getAskDataSceneName(scene, payloadSceneNameById);
       const status = String(scene?.status || resultPayload.status || '').toLowerCase();
       const failed = status === 'failed' || status === 'error';
-      const detail = failed ? scene?.error || scene?.message || '查询失败' : `${scene?.row_count ?? 0} 行`;
+      const detail = failed
+        ? extractErrorText(scene?.error) || textValue(scene?.message) || '查询失败'
+        : `${scene?.row_count ?? 0} 行`;
       return {
         id: getAskDataStageId(callId, `sql-exec-${sceneId}`),
         title: `${failed ? 'SQL 执行失败' : 'SQL 执行成功'}：${sceneName}`,
@@ -798,6 +852,7 @@ interface ChatMessage {
     owner?: string;
   };
   attachedSkill?: { name: string; id: string };
+  attachedScenes?: Array<{ scene_id: string; name: string }>;
   attachedDb?: { db_name: string; db_type: string };
   taskPlan?: TaskItem[];
   attachedConnectors?: AttachedConnector[];
@@ -1161,7 +1216,10 @@ const convertToManusFormat = (
     if (actionLower === 'code_interpreter' || actionLower === 'execute_analysis') return 'python';
     if (actionLower === 'shell_interpreter') return 'bash';
     if (actionLower === 'ask_data_stage') return 'task';
+    if (actionLower === 'react_thinking') return 'task';
+    if (actionLower === 'final_response') return 'task';
     if (actionLower === 'final_response_thought') return 'task';
+    if (actionLower === 'html_interpreter') return 'html';
     if (actionLower === 'question') return 'question';
 
     const lower = (title || '').toLowerCase();
@@ -1199,6 +1257,10 @@ const convertToManusFormat = (
 
   const isCompletedThinkingPlaceholder = (step: ExecutionStep) => {
     if (step.status === 'running') return false;
+    const actionLower = String(step.action || '')
+      .trim()
+      .toLowerCase();
+    if (actionLower === 'react_thinking') return true;
     const title = (step.title || '')
       .trim()
       .toLowerCase()
@@ -1326,6 +1388,84 @@ const convertToManusFormat = (
     };
   };
 
+  const resolveStepPresentation = (
+    raw: ExecutionStep,
+    disp: ExecutionStep,
+    st: 'pending' | 'running' | 'completed' | 'error' | 'cancelled',
+    detailText?: string,
+  ): { title: string; detail?: string; badgeLabel?: string } | null => {
+    const codePres = resolveCodeStepPresentation(raw, disp, st, detailText);
+    if (codePres) return codePres;
+    const act = String(disp.action || '').toLowerCase();
+    if (act === 'react_thinking') {
+      return {
+        badgeLabel: '任务规划',
+        title: disp.title || '正在规划下一步',
+        detail: detailText || '正在分析任务并决定下一步操作',
+      };
+    }
+    if (act === 'final_response') {
+      const isPlaceholder = !detailText || detailText.toLowerCase() === 'final response';
+      return {
+        badgeLabel: '最终回复',
+        title:
+          st === 'running' || st === 'pending'
+            ? '正在生成最终回复'
+            : st === 'error'
+              ? '最终回复失败'
+              : st === 'cancelled'
+                ? '最终回复已取消'
+                : '最终回复',
+        detail: isPlaceholder
+          ? st === 'running' || st === 'pending'
+            ? '正在结合数据与口径整理回答'
+            : st === 'error'
+              ? '最终回复生成失败'
+              : st === 'cancelled'
+                ? '最终回复已取消'
+                : '已生成最终回答'
+          : detailText,
+      };
+    }
+    if (act === 'html_interpreter') {
+      const isPlaceholder =
+        !detailText || detailText === 'Thought/Action/Observation' || /^Action:\s*html_interpreter$/i.test(detailText);
+      return {
+        badgeLabel: '报告生成',
+        title:
+          st === 'running' || st === 'pending'
+            ? '报告页面生成中'
+            : st === 'error'
+              ? '报告页面生成失败'
+              : st === 'cancelled'
+                ? '报告页面生成已取消'
+                : '报告页面生成完成',
+        detail: isPlaceholder
+          ? st === 'running' || st === 'pending'
+            ? '正在构建可视化分析报告页面'
+            : st === 'error'
+              ? '点击节点查看错误详情'
+              : st === 'cancelled'
+                ? '报告页面生成已取消'
+                : '点击节点预览生成的报告页面'
+          : detailText,
+      };
+    }
+    if (act === 'load_skill' && String(disp.title || '').toLowerCase() === 'load_skill') {
+      const isPlaceholder = !detailText || detailText === 'Thought/Action/Observation';
+      return {
+        badgeLabel: '加载技能',
+        title: st === 'running' || st === 'pending' ? '正在加载技能' : st === 'error' ? '技能加载失败' : '技能加载完成',
+        detail: isPlaceholder
+          ? st === 'running' || st === 'pending'
+            ? '正在读取技能说明与规范'
+            : '已加载技能说明'
+          : detailText,
+      };
+    }
+    return null;
+  };
+
   // Group steps into sections (for now, create one section with all steps)
   // In a more advanced version, you could group by phase/category
   const steps: ManusExecutionStep[] = execution.steps
@@ -1344,9 +1484,9 @@ const convertToManusFormat = (
       const displayStep = normalizeAskDataStepRecord(step, sceneNameById);
       const cleanDetail = displayStep.detail?.replace(/^Thought:.*\n?/gm, '').trim();
       const mappedStatus = getStepStatus(step.status);
-      const codePresentation = resolveCodeStepPresentation(step, displayStep, mappedStatus, cleanDetail);
-      const finalTitle = codePresentation?.title || displayStep.title || `Step ${step.step}`;
-      const finalDetail = codePresentation ? codePresentation.detail : cleanDetail;
+      const stepPresentation = resolveStepPresentation(step, displayStep, mappedStatus, cleanDetail);
+      const finalTitle = stepPresentation?.title || displayStep.title || `Step ${step.step}`;
+      const finalDetail = stepPresentation ? stepPresentation.detail : cleanDetail;
       return {
         id: step.id,
         type: getStepType(displayStep.title, displayStep.action),
@@ -1356,7 +1496,7 @@ const convertToManusFormat = (
         parentId: displayStep.action === 'final_response' ? undefined : step.parentId,
         action: displayStep.action,
         phase: (displayStep as any).phase,
-        badgeLabel: codePresentation?.badgeLabel,
+        badgeLabel: stepPresentation?.badgeLabel,
         status: mappedStatus,
         errorMessage: step.errorMessage,
         retryResolved: step.retryResolved,
@@ -1385,9 +1525,9 @@ const convertToManusFormat = (
       const displayStep = normalizeAskDataStepRecord(step, sceneNameById);
       const cleanDetail = displayStep.detail?.replace(/^Thought:.*\n?/gm, '').trim();
       const mappedStatus = getStepStatus(step.status);
-      const codePresentation = resolveCodeStepPresentation(step, displayStep, mappedStatus, cleanDetail);
-      const activeTitle = codePresentation?.title || displayStep.title || `Step ${step.step}`;
-      const activeDetail = codePresentation ? codePresentation.detail : cleanDetail;
+      const activePresentation = resolveStepPresentation(step, displayStep, mappedStatus, cleanDetail);
+      const activeTitle = activePresentation?.title || displayStep.title || `Step ${step.step}`;
+      const activeDetail = activePresentation ? activePresentation.detail : cleanDetail;
       activeStep = {
         id: step.id,
         type: getStepType(displayStep.title, displayStep.action),
@@ -1420,18 +1560,81 @@ const Playground: NextPage = () => {
   const runManager = useReactRunManager();
   const { t: translate } = useTranslation();
   const t = translate as unknown as (key: string, options?: Record<string, unknown>) => string;
-  const { model, setModel, resetModelToDefault } = useContext(ChatContext);
+  const { isAuthenticated, model, setModel, resetModelToDefault } = useContext(ChatContext);
   const interfaceStyle = useInterfaceStyle();
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false);
   const [askDataSceneNameById, setAskDataSceneNameById] = useState<AskDataSceneNameLookup>({});
   const askDataSceneNameByIdRef = useRef<AskDataSceneNameLookup>({});
+  const [availableScenes, setAvailableScenes] = useState<Capability[]>([]);
+  const [availableScenesLoading, setAvailableScenesLoading] = useState(false);
+  const [selectedScenes, setSelectedScenes] = useState<Capability[]>([]);
+  const [isSceneDrawerOpen, setIsSceneDrawerOpen] = useState(false);
+  const heroInputRef = useRef<any>(null);
+  const chatInputRef = useRef<any>(null);
 
   useEffect(() => {
     askDataSceneNameByIdRef.current = askDataSceneNameById;
   }, [askDataSceneNameById]);
 
+  const refreshAvailableScenes = useCallback(
+    async (options?: { silent?: boolean }) => {
+      if (!isAuthenticated) {
+        setAvailableScenes([]);
+        setSelectedScenes([]);
+        return;
+      }
+      if (!options?.silent) setAvailableScenesLoading(true);
+      try {
+        const response = await listCapabilities();
+        const items = response.data?.items ?? [];
+        setAvailableScenes(items);
+        const capabilityLookup: AskDataSceneNameLookup = {};
+        const byId = new Map<string, Capability>();
+        items.forEach(item => {
+          if (item.scene_id) {
+            byId.set(item.scene_id, item);
+            if (item.name) capabilityLookup[item.scene_id] = item.name;
+          }
+        });
+        if (Object.keys(capabilityLookup).length > 0) {
+          setAskDataSceneNameById(prev => ({ ...prev, ...capabilityLookup }));
+        }
+        // Reconcile pinned scenes against the caller's latest authorized active list.
+        setSelectedScenes(prev => prev.map(item => byId.get(item.scene_id)).filter(Boolean) as Capability[]);
+      } catch {
+        // Keep current state on transient network error; auth expiry is handled globally.
+      } finally {
+        if (!options?.silent) setAvailableScenesLoading(false);
+      }
+    },
+    [isAuthenticated],
+  );
+
   useEffect(() => {
+    void refreshAvailableScenes();
+  }, [refreshAvailableScenes]);
+
+  useEffect(() => {
+    if (!isAuthenticated || typeof window === 'undefined') return;
+    let lastRefreshAt = Date.now();
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastRefreshAt < 5000) return;
+      lastRefreshAt = now;
+      void refreshAvailableScenes({ silent: true });
+    };
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    return () => {
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+    };
+  }, [isAuthenticated, refreshAvailableScenes]);
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
     let cancelled = false;
     void (async () => {
       const pageSize = 100;
@@ -1456,6 +1659,35 @@ const Playground: NextPage = () => {
     return () => {
       cancelled = true;
     };
+  }, [isAuthenticated]);
+
+  const focusActiveInput = useCallback(() => {
+    window.requestAnimationFrame(() => {
+      const target = chatInputRef.current || heroInputRef.current;
+      target?.focus?.();
+    });
+  }, []);
+
+  const handleToggleScene = useCallback(
+    (scene: Capability) => {
+      setSelectedScenes(prev => {
+        const exists = prev.some(item => item.scene_id === scene.scene_id);
+        if (exists) {
+          return prev.filter(item => item.scene_id !== scene.scene_id);
+        }
+        if (prev.length >= MAX_SELECTED_ASK_DATA_SCENES) {
+          message.warning(`单次提问最多挂载 ${MAX_SELECTED_ASK_DATA_SCENES} 个查数场景`);
+          return prev;
+        }
+        return [...prev, scene];
+      });
+      focusActiveInput();
+    },
+    [focusActiveInput],
+  );
+
+  const handleRemoveScene = useCallback((sceneId: string) => {
+    setSelectedScenes(prev => prev.filter(item => item.scene_id !== sceneId));
   }, []);
 
   useEffect(() => {
@@ -1464,6 +1696,18 @@ const Playground: NextPage = () => {
       setQuery(prompt);
     }
   }, [router.query.q]);
+
+  useEffect(() => {
+    const sceneParam = router.query.scene_id;
+    if (typeof sceneParam !== 'string' || !sceneParam.trim() || availableScenes.length === 0) return;
+    const matched = availableScenes.find(item => item.scene_id === sceneParam.trim());
+    if (!matched) return;
+    setSelectedScenes(prev =>
+      prev.some(item => item.scene_id === matched.scene_id)
+        ? prev
+        : [...prev.slice(0, MAX_SELECTED_ASK_DATA_SCENES - 1), matched],
+    );
+  }, [router.query.scene_id, availableScenes]);
 
   // Contexts
   const [uploadedFiles, setUploadedFiles] = useState<File[]>([]);
@@ -1733,6 +1977,7 @@ const Playground: NextPage = () => {
     setActiveViewMsgId(null);
     uploadedFilesRef.current = [];
     setUploadedFiles([]);
+    setSelectedScenes([]);
     setUploadedFilePath(null);
     setFilePreview(null);
     setFilePreviewError(null);
@@ -2731,6 +2976,7 @@ const Playground: NextPage = () => {
   const handleStart = async (inputQuery = query, overrideFiles?: File[] | null, overrideSkill?: Skill | null) => {
     const effectiveFiles = overrideFiles !== undefined ? overrideFiles || [] : uploadedFiles;
     const effectiveSkill = overrideSkill !== undefined ? overrideSkill : selectedSkill;
+    const effectiveScenes = selectedScenes;
     if (loading) {
       handleCancelRun();
       return;
@@ -2883,6 +3129,13 @@ const Playground: NextPage = () => {
           format: currentUploadedAttachments[index]?.format || undefined,
         })),
         attachedSkill: effectiveSkill ? { name: effectiveSkill.name, id: effectiveSkill.id } : undefined,
+        attachedScenes:
+          effectiveScenes.length > 0
+            ? effectiveScenes.map(scene => ({
+                scene_id: scene.scene_id,
+                name: scene.name || scene.scene_id,
+              }))
+            : undefined,
         attachedConnectors:
           selectedConnectors.length > 0
             ? selectedConnectors.map(c => ({
@@ -2904,6 +3157,9 @@ const Playground: NextPage = () => {
 
     setLoading(true);
     setQuery(''); // Clear input
+    if (effectiveScenes.length > 0) {
+      setSelectedScenes([]);
+    }
     setStreamingSummary('');
     setActiveViewMsgId(responseId); // Auto-switch right panel to new round
 
@@ -2986,6 +3242,7 @@ const Playground: NextPage = () => {
           }
         : {}),
       ...(effectiveSkill ? { skill_id: effectiveSkill.id, skill_name: effectiveSkill.name } : {}),
+      ...(effectiveScenes.length > 0 ? { scene_ids: effectiveScenes.map(scene => scene.scene_id) } : {}),
       ...(selectedConnectors.length > 0 ? { connector_ids: selectedConnectors.map(c => c.id) } : {}),
     };
     const selectParam = appCode === 'chat_react_agent' ? '' : appCode;
@@ -3011,6 +3268,10 @@ const Playground: NextPage = () => {
 
       if (!response.ok) {
         const errorPayload = await response.json().catch(() => null);
+        const errorCode = typeof errorPayload?.detail?.code === 'string' ? errorPayload.detail.code : '';
+        if (errorCode === 'SCENE_ACCESS_FORBIDDEN' || errorCode === 'SCENE_NOT_ACTIVE') {
+          void refreshAvailableScenes({ silent: true });
+        }
         const detail =
           typeof errorPayload?.detail === 'string'
             ? errorPayload.detail
@@ -3197,8 +3458,13 @@ const Playground: NextPage = () => {
               collapsed: false,
               stepThoughts: {},
             };
-            const steps = current.steps.some(step => step.id === id)
-              ? current.steps.map(step =>
+            const baseSteps = current.steps.map(step =>
+              step.status === 'running' && String(step.action || '').toLowerCase() === 'react_thinking'
+                ? { ...step, status: 'done' as const }
+                : step,
+            );
+            const steps = baseSteps.some(step => step.id === id)
+              ? baseSteps.map(step =>
                   step.id === id
                     ? {
                         ...step,
@@ -3223,10 +3489,10 @@ const Playground: NextPage = () => {
                     : step,
                 )
               : [
-                  ...current.steps,
+                  ...baseSteps,
                   {
                     id,
-                    step: current.steps.length + 1,
+                    step: baseSteps.length + 1,
                     title: visibleStageTitle || '正在查询业务数据',
                     detail: stageDetail,
                     status: visibleStageStatus,
@@ -3452,7 +3718,8 @@ const Playground: NextPage = () => {
                       ...step,
                       title: payload.title,
                       detail: payload.detail,
-                      phase: payload.phase,
+                      phase: payload.phase ?? step.phase,
+                      action: payload.action || step.action,
                       todoMeta: payload.todo_meta || step.todoMeta,
                       status: 'running' as const,
                     }
@@ -3639,6 +3906,7 @@ const Playground: NextPage = () => {
                 ? {
                     ...item,
                     status: payload.status || 'done',
+                    durationMs: typeof payload.duration_ms === 'number' ? payload.duration_ms : item.durationMs,
                     errorType: payload.error_type || item.errorType,
                     errorMessage: payload.error_message || item.errorMessage,
                   }
@@ -4391,6 +4659,7 @@ const Playground: NextPage = () => {
                             attachedFiles={round.humanMsg?.attachedFiles}
                             attachedKnowledge={round.humanMsg?.attachedKnowledge}
                             attachedSkill={round.humanMsg?.attachedSkill}
+                            attachedScenes={round.humanMsg?.attachedScenes}
                             attachedDb={round.humanMsg?.attachedDb}
                             taskPlan={round.viewMsg?.taskPlan}
                             runStatus={round.viewMsg?.runStatus}
@@ -4545,7 +4814,13 @@ const Playground: NextPage = () => {
                               <TaskPlanCard tasks={taskPlan} embedded />
                             </div>
                           )}
+                          <SelectedSceneTags
+                            scenes={selectedScenes}
+                            onRemove={handleRemoveScene}
+                            onToggle={handleToggleScene}
+                          />
                           <Input.TextArea
+                            ref={chatInputRef}
                             value={query}
                             onChange={e => {
                               const newValue = e.target.value;
@@ -4561,7 +4836,11 @@ const Playground: NextPage = () => {
                               }
                             }}
                             placeholder={
-                              t('ask_data_question') || 'Ask a question, upload a CSV, or generate a report...'
+                              selectedScenes.length === 1
+                                ? `向「${selectedScenes[0].name || selectedScenes[0].scene_id}」提问，例如按时间、部门或指标统计...`
+                                : selectedScenes.length > 1
+                                  ? `在已挂载的 ${selectedScenes.length} 个查数场景中联合提问...`
+                                  : t('ask_data_question') || 'Ask a question, upload a CSV, or generate a report...'
                             }
                             autoSize={{ minRows: 2, maxRows: 6 }}
                             className='flex-1 resize-none !border-none !shadow-none !bg-transparent px-0 py-2'
@@ -4725,6 +5004,12 @@ const Playground: NextPage = () => {
                                   </Button>
                                 </Tooltip>
                               </Popover>
+
+                              <ScenePickerToolbarButton
+                                scenesCount={availableScenes.length}
+                                selectedScenes={selectedScenes}
+                                onClick={() => setIsSceneDrawerOpen(true)}
+                              />
 
                               {/* Separator dot */}
                               <div className='w-px h-4 bg-gray-200 dark:bg-gray-700 mx-0.5' />
@@ -4981,7 +5266,14 @@ const Playground: NextPage = () => {
                         </div>
                       )}
 
+                      <SelectedSceneTags
+                        scenes={selectedScenes}
+                        onRemove={handleRemoveScene}
+                        onToggle={handleToggleScene}
+                      />
+
                       <Input.TextArea
+                        ref={heroInputRef}
                         value={query}
                         onChange={e => {
                           const newValue = e.target.value;
@@ -4996,7 +5288,13 @@ const Playground: NextPage = () => {
                             if (!loading) handleStart();
                           }
                         }}
-                        placeholder={t('ask_data_question') || 'Ask a question, upload a CSV, or generate a report...'}
+                        placeholder={
+                          selectedScenes.length === 1
+                            ? `向「${selectedScenes[0].name || selectedScenes[0].scene_id}」提问，例如按时间、部门或指标统计...`
+                            : selectedScenes.length > 1
+                              ? `在已挂载的 ${selectedScenes.length} 个查数场景中联合提问...`
+                              : t('ask_data_question') || 'Ask a question, upload a CSV, or generate a report...'
+                        }
                         autoSize={{ minRows: 3, maxRows: 8 }}
                         className='industrial-command-input text-lg resize-none !border-none !shadow-none !bg-transparent px-2 py-2 mb-2'
                         style={{ backgroundColor: 'transparent' }}
@@ -5164,6 +5462,12 @@ const Playground: NextPage = () => {
                             </Tooltip>
                           </Popover>
 
+                          <ScenePickerToolbarButton
+                            scenesCount={availableScenes.length}
+                            selectedScenes={selectedScenes}
+                            onClick={() => setIsSceneDrawerOpen(true)}
+                          />
+
                           {/* Separator dot */}
                           <div className='w-px h-4 bg-gray-200 dark:bg-gray-700 mx-0.5' />
 
@@ -5228,62 +5532,14 @@ const Playground: NextPage = () => {
                     </div>
                   </div>
                 </div>
-                {isWorkbenchStyle(interfaceStyle) && !conversationId && (
-                  <>
-                    <div className='slate-welcome-cards'>
-                      <button
-                        type='button'
-                        className='slate-welcome-card'
-                        onClick={() => setQuery('帮我查询近期的核心业务指标趋势，并按维度对比变化')}
-                      >
-                        <div className='slate-welcome-card-head'>
-                          <span className='slate-welcome-card-icon'>
-                            <BarChartOutlined />
-                          </span>
-                          <span className='slate-welcome-card-title'>业务问数查询</span>
-                        </div>
-                        <span className='slate-welcome-card-desc'>按指标与口径查询明细、趋势及多维对比</span>
-                      </button>
-
-                      <button
-                        type='button'
-                        className='slate-welcome-card'
-                        onClick={() => setQuery('综合当前可用业务数据，帮我生成一份结构化的深度分析报告')}
-                      >
-                        <div className='slate-welcome-card-head'>
-                          <span className='slate-welcome-card-icon'>
-                            <FileTextOutlined />
-                          </span>
-                          <span className='slate-welcome-card-title'>生成分析报告</span>
-                        </div>
-                        <span className='slate-welcome-card-desc'>结合多源数据自动提炼结论、图表与建议</span>
-                      </button>
-
-                      <button
-                        type='button'
-                        className='slate-welcome-card'
-                        onClick={() => setQuery('分析我上传的表格数据，输出关键统计指标与可视化图表')}
-                      >
-                        <div className='slate-welcome-card-head'>
-                          <span className='slate-welcome-card-icon'>
-                            <FileExcelOutlined />
-                          </span>
-                          <span className='slate-welcome-card-title'>表格数据洞察</span>
-                        </div>
-                        <span className='slate-welcome-card-desc'>点击左下角 + 上传 Excel / CSV 快速分析</span>
-                      </button>
-
-                      <button type='button' className='slate-welcome-card' onClick={() => setIsSkillPanelOpen(true)}>
-                        <div className='slate-welcome-card-head'>
-                          <span className='slate-welcome-card-icon'>
-                            <ThunderboltOutlined />
-                          </span>
-                          <span className='slate-welcome-card-title'>调用专项技能</span>
-                        </div>
-                        <span className='slate-welcome-card-desc'>打开技能面板，一键启用内置分析工作流</span>
-                      </button>
-                    </div>
-                  </>
+                {!conversationId && (
+                  <HomeScenePillBar
+                    scenes={availableScenes}
+                    selectedSceneIds={selectedScenes.map(scene => scene.scene_id)}
+                    loading={availableScenesLoading}
+                    onToggleScene={handleToggleScene}
+                    onOpenDrawer={() => setIsSceneDrawerOpen(true)}
+                  />
                 )}
                 <div className='terminal-only terminal-window-status'>
                   <span>{loading ? '[ 执行中 ]' : '[ 等待输入 ]'}</span>
@@ -5296,6 +5552,17 @@ const Playground: NextPage = () => {
             </div>
           )}
         </div>
+        <SceneCatalogDrawer
+          open={isSceneDrawerOpen}
+          scenes={availableScenes}
+          selectedSceneIds={selectedScenes.map(scene => scene.scene_id)}
+          onClose={() => {
+            setIsSceneDrawerOpen(false);
+            focusActiveInput();
+          }}
+          onToggleScene={handleToggleScene}
+          onClearSelection={() => setSelectedScenes([])}
+        />
         <ConfirmDialog confirmation={pendingConfirmation} onApprove={approve} onDeny={deny} onDismiss={dismiss} />
       </div>
     </ConfigProvider>

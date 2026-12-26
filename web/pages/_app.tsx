@@ -4,6 +4,7 @@ import SideBar from '@/components/layout/side-bar';
 import { installAxiosAuthRetry, installFetchAuthRetry, isAuthExpiryRedirecting } from '@/utils/auth-session';
 import { STORAGE_LANG_KEY, STORAGE_USERINFO_KEY } from '@/utils/constants/index';
 import {
+  DEFAULT_INTERFACE_STYLE,
   getInterfaceStyle,
   isDashboardStyle,
   isSlateLightStyle,
@@ -107,7 +108,7 @@ function CssWrapper({ children }: { children: React.ReactElement }) {
 function LayoutWrapper({ children }: { children: React.ReactNode }) {
   const { isAuthenticated, setIsAuthenticated, isMenuExpand, mode } = useContext(ChatContext);
   const { i18n } = useTranslation();
-  const [interfaceStyle, setInterfaceStyle] = useState<InterfaceStyle>('dashboard');
+  const [interfaceStyle, setInterfaceStyle] = useState<InterfaceStyle>(DEFAULT_INTERFACE_STYLE);
 
   const router = useRouter();
 

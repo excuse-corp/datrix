@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from ..query.query_spec import QueryFilter, TimeRange
+from ..query.query_spec import QueryFilter, QuerySpec, TimeRange
 
 
 class Clarification(BaseModel):
@@ -32,6 +32,19 @@ class PlanTask(BaseModel):
     order_by: list[dict[str, str]] = Field(default_factory=list)
     limit: int = 1000
     ontology_refs: list[str] = Field(default_factory=list)
+
+    def query_spec(self) -> QuerySpec:
+        """Use the same explicit query contract for validation and execution."""
+        return QuerySpec(
+            dimensions=self.dimensions,
+            metrics=self.metrics,
+            time_grain=self.time_grain,
+            time_range=self.time_range,
+            named_filters=self.named_filters,
+            filters=self.filters,
+            order_by=self.order_by,
+            limit=self.limit,
+        )
 
 
 class CombinePlan(BaseModel):

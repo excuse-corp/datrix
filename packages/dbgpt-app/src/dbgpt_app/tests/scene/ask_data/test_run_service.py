@@ -34,6 +34,8 @@ class FakeOrchestrator:
     async def execute(self, *, plan, engine_resolver, **kwargs):
         self.calls += 1
         self.execute_kwargs = kwargs
+        if plan.action == "execute":
+            kwargs["on_plan_validated"](self.plan_validator.validate(plan))
         return self.result
 
 

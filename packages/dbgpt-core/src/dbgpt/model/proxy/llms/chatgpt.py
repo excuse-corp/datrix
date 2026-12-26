@@ -38,8 +38,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-_QWEN38_REASONING_EFFORTS = {"low", "medium", "xhigh"}
+_QWEN38_DISABLE_THINKING_EFFORTS = {"none", "off", "false", "disable", "disabled"}
+_QWEN38_REASONING_EFFORTS = {"none", "low", "medium", "xhigh"}
 _QWEN38_REASONING_EFFORT_ALIASES = {
+    "none": "none",
+    "off": "none",
+    "disable": "none",
+    "disabled": "none",
     "low": "low",
     "medium": "medium",
     "xhigh": "xhigh",
@@ -74,7 +79,7 @@ def _normalize_qwen38_reasoning_effort(value: Any) -> str:
 
     raise ValueError(
         f"Unsupported Qwen3.8 reasoning_effort {value!r}; "
-        "supported values are low, medium, and xhigh"
+        "supported values are none, low, medium, and xhigh"
     )
 
 
@@ -429,12 +434,25 @@ class OpenAILLMClient(ProxyLLMClient):
                 extra_body[key] = payload[key]
             payload.pop(key, None)
 
-        configured_thinking = self._openai_compatible_thinking_enabled
-        enable_thinking = _normalize_optional_bool(
-            extra_body.get("enable_thinking", configured_thinking)
+        raw_effort_value = extra_body.get("reasoning_effort")
+        effort_disables_thinking = (
+            raw_effort_value is not None
+            and str(raw_effort_value).strip().lower()
+            in _QWEN38_DISABLE_THINKING_EFFORTS
         )
+        configured_thinking = self._openai_compatible_thinking_enabled
+        if "enable_thinking" in extra_body:
+            enable_thinking = _normalize_optional_bool(extra_body.get("enable_thinking"))
+        elif effort_disables_thinking:
+            enable_thinking = False
+        else:
+            enable_thinking = _normalize_optional_bool(configured_thinking)
         if enable_thinking is False:
             extra_body["enable_thinking"] = False
+            raw_ctk = extra_body.get("chat_template_kwargs")
+            ctk = dict(raw_ctk) if isinstance(raw_ctk, dict) else {}
+            ctk["enable_thinking"] = False
+            extra_body["chat_template_kwargs"] = ctk
             extra_body.pop("reasoning_effort", None)
             extra_body.pop("thinking_budget", None)
             payload["extra_body"] = extra_body

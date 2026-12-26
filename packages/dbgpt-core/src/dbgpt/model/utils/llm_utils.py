@@ -87,10 +87,15 @@ def parse_model_request(
         default_model (str): default model name
         stream (bool, optional): whether stream. Defaults to True.
     """
+    raw_context = params.get("context")
+    raw_extra = params.get("extra")
+    if not isinstance(raw_extra, dict) and isinstance(raw_context, dict):
+        raw_extra = raw_context.get("extra")
     context = ModelRequestContext(
         stream=stream,
         user_name=params.get("user_name"),
         request_id=params.get("request_id"),
+        extra=dict(raw_extra) if isinstance(raw_extra, dict) else {},
         is_reasoning_model=params.get("is_reasoning_model", False),
     )
     request = ModelRequest.build_request(

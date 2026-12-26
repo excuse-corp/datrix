@@ -12,6 +12,10 @@ class QuerySafetyError(ValueError):
     pass
 
 
+class RepairableQueryError(QuerySafetyError):
+    """A correctable parse or projection error in a generated query."""
+
+
 class QueryAstValidator:
     def validate(
         self, sql: str, snapshot: Snapshot, *, dialect: str | None = None
@@ -19,11 +23,11 @@ class QueryAstValidator:
         try:
             statements = sqlglot.parse(sql, read=self._sqlglot_dialect(dialect))
         except sqlglot.errors.ParseError as exc:
-            raise QuerySafetyError("SQL AST parse failed") from exc
+            raise RepairableQueryError("SQL AST parse failed") from exc
         if len(statements) != 1:
             raise QuerySafetyError("Only one SQL statement is allowed")
         statement = statements[0]
-        if not isinstance(statement, (exp.Select, exp.With)):
+        if not isinstance(statement, (exp.Select, exp.With, exp.Union)):
             raise QuerySafetyError("Only SELECT statements are allowed")
         if any(
             statement.find(node)
@@ -38,7 +42,14 @@ class QueryAstValidator:
         ):
             raise QuerySafetyError("Write or command expressions are not allowed")
         if any(self._selects_star(select) for select in statement.find_all(exp.Select)):
-            raise QuerySafetyError("SELECT * is not allowed")
+            raise RepairableQueryError("SELECT * is not allowed")
+        if self._sqlglot_dialect(dialect) == "postgres":
+            for node in statement.find_all(exp.Anonymous):
+                if str(node.name or "").lower() in {"ilike", "like"}:
+                    raise RepairableQueryError(
+                        "In PostgreSQL, LIKE and ILIKE are infix operators "
+                        "(e.g. column ILIKE '%keyword%'), not function calls"
+                    )
         forbidden_functions = {
             "bulk",
             "dblink",
@@ -86,7 +97,9 @@ class QueryAstValidator:
     @staticmethod
     def _selects_star(select: exp.Select) -> bool:
         for expression in select.expressions:
-            target = expression.this if isinstance(expression, exp.Alias) else expression
+            target = (
+                expression.this if isinstance(expression, exp.Alias) else expression
+            )
             if isinstance(target, exp.Star):
                 return True
             if isinstance(target, exp.Column) and isinstance(target.this, exp.Star):
@@ -94,4 +107,4 @@ class QueryAstValidator:
         return False
 
 
-__all__ = ["QueryAstValidator", "QuerySafetyError"]
+__all__ = ["QueryAstValidator", "QuerySafetyError", "RepairableQueryError"]
